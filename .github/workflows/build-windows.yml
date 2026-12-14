@@ -32,7 +32,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: |
           npm run build
-          npx electron-builder --win --config electron-builder.yml -c.extraMetadata.author=SerialPulse -c.extraMetadata.description="SerialPulse Workbench"
+          npx electron-builder --win --config electron-builder.yml --publish never
 
       - name: Upload Windows EXE Artifacts
         uses: actions/upload-artifact@v4

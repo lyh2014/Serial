@@ -2,6 +2,9 @@ appId: com.serialpulse.workbench
 productName: SerialPulse
 copyright: Copyright © 2026 SerialPulse
 npmRebuild: false
+extraMetadata:
+  author: SerialPulse
+  description: SerialPulse Serial Port & TCP/UDP Debugger + Real-Time Waveform Workbench
 directories:
   output: release
 files:
