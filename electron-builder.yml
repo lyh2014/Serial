@@ -11,7 +11,9 @@ files:
   - dist/**/*
   - electron/**/*
   - package.json
+  - "!node_modules/**/*"
 win:
+  signAndEditExecutable: false
   target:
     - target: nsis
       arch:
@@ -19,13 +21,13 @@ win:
     - target: portable
       arch:
         - x64
-  artifactName: "${productName}-${version}-${os}-${arch}-${target}.${ext}"
 nsis:
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: SerialPulse 串口调试助手
+  shortcutName: SerialPulse
 portable:
   artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
