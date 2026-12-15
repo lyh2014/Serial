@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Copy,
@@ -13,6 +13,112 @@ import {
 } from 'lucide-react';
 import { ExtendedCommand, LogEntry, SearchMatch } from '../types/serial';
 import { bytesToHexString, findLogMatches } from '../core/protocols';
+import { layoutLine, LineMatch, TextStyle } from '../core/ansi';
+
+function lineColorFor(entry: LogEntry, txEchoColor: string): string {
+  switch (entry.direction) {
+    case 'tx':
+      return txEchoColor;
+    case 'sys':
+      return '#38BDF8';
+    case 'err':
+      return '#FB7185';
+    default:
+      return '#D5DEE8';
+  }
+}
+
+function pieceStyle(style: TextStyle | undefined): React.CSSProperties | undefined {
+  if (!style) return undefined;
+  const css: React.CSSProperties = {};
+  if (style.color) css.color = style.color;
+  if (style.bold) css.fontWeight = 600;
+  if (style.dim) css.opacity = 0.7;
+  if (style.italic) css.fontStyle = 'italic';
+  return css;
+}
+
+interface LogLineProps {
+  entry: LogEntry;
+  /** What to show: the text, or the hex dump when hex display is on. */
+  body: string;
+  color: string;
+  selected: boolean;
+  showDecodedTags: boolean;
+  matches?: LineMatch[];
+  /** Index of the search hit the user is on, when it is inside this line. */
+  activeMatch: number | null;
+  onSelect: (id: string) => void;
+  registerRef: (id: string, el: HTMLDivElement | null) => void;
+}
+
+/**
+ * One line of the terminal. It is drawn on its own so that a new line arriving does not
+ * re-render the thousands above it; for that, every prop must stay unchanged unless the
+ * line itself, the search or the selection changed.
+ */
+const LogLine = memo(function LogLine({
+  entry,
+  body,
+  color,
+  selected,
+  showDecodedTags,
+  matches,
+  activeMatch,
+  onSelect,
+  registerRef,
+}: LogLineProps) {
+  const pieces = useMemo(
+    () => layoutLine(entry.spans && body === entry.text ? entry.spans : [{ text: body }], matches),
+    [entry, body, matches]
+  );
+  const ref = useCallback((el: HTMLDivElement | null) => registerRef(entry.id, el), [entry.id, registerRef]);
+
+  return (
+    <div
+      ref={ref}
+      onClick={() => onSelect(entry.id)}
+      className={`group px-1.5 py-0.5 rounded-xs whitespace-pre-wrap break-all transition-colors ${
+        selected ? 'bg-[#172030]' : 'hover:bg-[#111722]'
+      }`}
+      style={{ color }}
+    >
+      {entry.direction === 'tx' && (
+        <span className="text-[11px] opacity-80 mr-1.5 select-none">[TX {entry.timestamp}]</span>
+      )}
+      {pieces.map((piece, i) => {
+        const underline = piece.style?.underline ? 'underline' : undefined;
+        // The hit the user is on keeps its dark text so it stays readable on the highlight.
+        const style = pieceStyle(activeMatch !== null && piece.match === activeMatch ? undefined : piece.style);
+        if (piece.match === null) {
+          return piece.style ? (
+            <span key={i} style={style} className={underline}>
+              {piece.text}
+            </span>
+          ) : (
+            <React.Fragment key={i}>{piece.text}</React.Fragment>
+          );
+        }
+        return (
+          <mark
+            key={i}
+            style={style}
+            className={
+              piece.match === activeMatch
+                ? 'bg-[#F59E0B] text-slate-950 rounded-xs px-0.5 font-semibold'
+                : `bg-[#0EA5E9]/35 rounded-xs px-0.5 ${underline ?? ''}`
+            }
+          >
+            {piece.text}
+          </mark>
+        );
+      })}
+      {showDecodedTags && entry.decodedSummary && (
+        <span className="ml-2 text-[11px] text-[#38BDF8]/80 select-none">[{entry.decodedSummary}]</span>
+      )}
+    </div>
+  );
+});
 
 interface TerminalPaneProps {
   logs: LogEntry[];
@@ -101,10 +207,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   }, [findOpen, findQuery, searchableEntries, caseSensitive, useRegex]);
 
   const matchesByEntry = useMemo(() => {
-    const map = new Map<string, { match: SearchMatch; globalIdx: number }[]>();
+    const map = new Map<string, LineMatch[]>();
     searchResult.matches.forEach((m, idx) => {
       const arr = map.get(m.entryId) ?? [];
-      arr.push({ match: m, globalIdx: idx });
+      arr.push({ start: m.start, end: m.end, index: idx });
       map.set(m.entryId, arr);
     });
     return map;
@@ -229,38 +335,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   };
 
-  const renderHighlightedText = (entryId: string, content: string) => {
-    const entryMatches = matchesByEntry.get(entryId);
-    if (!entryMatches || entryMatches.length === 0) {
-      return content;
-    }
+  const registerEntryRef = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) entryRefs.current.set(id, el);
+    else entryRefs.current.delete(id);
+  }, []);
 
-    const nodes: React.ReactNode[] = [];
-    let cursor = 0;
-    entryMatches.forEach(({ match, globalIdx }, i) => {
-      if (match.start > cursor) {
-        nodes.push(content.slice(cursor, match.start));
-      }
-      const isCurrent = globalIdx === activeMatchIdx;
-      nodes.push(
-        <mark
-          key={`${entryId}-m-${i}`}
-          className={
-            isCurrent
-              ? 'bg-[#F59E0B] text-slate-950 rounded-xs px-0.5 font-semibold'
-              : 'bg-[#0EA5E9]/35 text-[#E6EDF5] rounded-xs px-0.5'
-          }
-        >
-          {content.slice(match.start, match.end)}
-        </mark>
-      );
-      cursor = match.end;
-    });
-    if (cursor < content.length) {
-      nodes.push(content.slice(cursor));
-    }
-    return nodes;
-  };
+  const selectEntry = useCallback((id: string) => {
+    setSelectedEntryId((prev) => (prev === id ? null : id));
+  }, []);
 
   const selectedEntry = useMemo(
     () => visibleLogs.find((l) => l.id === selectedEntryId) ?? null,
@@ -486,39 +568,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </div>
         ) : (
           visibleLogs.map((entry) => {
-            const displayBody = hexDisplay
-              ? entry.hexDump || bytesToHexString(entry.rawBytes)
-              : entry.text;
-            const isSelected = selectedEntryId === entry.id;
-
-            let lineColor = '#D5DEE8';
-            if (entry.direction === 'tx') lineColor = txEchoColor;
-            else if (entry.direction === 'sys') lineColor = '#38BDF8';
-            else if (entry.direction === 'err') lineColor = '#FB7185';
-
+            const body = hexDisplay ? entry.hexDump || bytesToHexString(entry.rawBytes) : entry.text;
+            const entryMatches = matchesByEntry.get(entry.id);
             return (
-              <div
+              <LogLine
                 key={entry.id}
-                ref={(el) => {
-                  if (el) entryRefs.current.set(entry.id, el);
-                  else entryRefs.current.delete(entry.id);
-                }}
-                onClick={() => setSelectedEntryId((prev) => (prev === entry.id ? null : entry.id))}
-                className={`group px-1.5 py-0.5 rounded-xs whitespace-pre-wrap break-all transition-colors ${
-                  isSelected ? 'bg-[#172030]' : 'hover:bg-[#111722]'
-                }`}
-                style={{ color: lineColor }}
-              >
-                {entry.direction === 'tx' && (
-                  <span className="text-[11px] opacity-80 mr-1.5 select-none">[TX {entry.timestamp}]</span>
-                )}
-                {renderHighlightedText(entry.id, displayBody)}
-                {showDecodedTags && entry.decodedSummary && (
-                  <span className="ml-2 text-[11px] text-[#38BDF8]/80 select-none">
-                    [{entry.decodedSummary}]
-                  </span>
-                )}
-              </div>
+                entry={entry}
+                body={body}
+                color={lineColorFor(entry, txEchoColor)}
+                selected={selectedEntryId === entry.id}
+                showDecodedTags={showDecodedTags}
+                matches={entryMatches}
+                activeMatch={
+                  entryMatches?.some((m) => m.index === activeMatchIdx) ? activeMatchIdx : null
+                }
+                onSelect={selectEntry}
+                registerRef={registerEntryRef}
+              />
             );
           })
         )}

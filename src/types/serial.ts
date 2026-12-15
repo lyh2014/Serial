@@ -1,3 +1,5 @@
+import type { TextSpan } from '../core/ansi';
+
 /** `serial` is a real COM port; the `sim-*` transports are built-in simulators. */
 export type TransportType = 'serial' | 'sim-nrf' | 'sim-pid' | 'sim-justfloat' | 'sim-modbus' | 'tcp-client' | 'tcp-server' | 'udp';
 
@@ -56,6 +58,8 @@ export interface LogEntry {
   hexDump: string;
   protocolTag?: string;
   decodedSummary?: string;
+  /** `text` split into pieces the device asked to draw in a color or emphasis. */
+  spans?: TextSpan[];
 }
 
 export interface WaveformChannel {

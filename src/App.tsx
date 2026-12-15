@@ -25,8 +25,8 @@ import {
   formatHexDump,
   parseHexString,
   parseTextLine,
-  stripControlSequences,
 } from './core/protocols';
+import { hasStyling, parseAnsiText } from './core/ansi';
 import { RxFrameAssembler, RxUnit } from './core/framer';
 import { getSerialApi, sameUsbDevice, SerialPortLike, usbInfoOf } from './core/webSerial';
 import { DEFAULT_PLUGINS, runRxPlugin, runTxPlugin } from './core/pluginEngine';
@@ -312,11 +312,12 @@ export default function App() {
       setRxFrameCount((c) => c + 1);
 
       const isText = unit.kind === 'text';
-      // Log lines often end with a color code; it is not part of the message.
-      let decodedText = stripControlSequences(decodeTextEncoding(rawBytes, settings.encoding)).replace(
-        /\r?\n$/,
-        ''
-      );
+      // Keep the colors the device asked for (ESC[31m ...), but work with the plain text.
+      const spans = parseAnsiText(decodeTextEncoding(rawBytes, settings.encoding));
+      let decodedText = spans
+        .map((span) => span.text)
+        .join('')
+        .replace(/\r?\n$/, '');
       let protocolTag: string | undefined;
       let decodedSummary: string | undefined;
       let scriptError: string | undefined;
@@ -366,6 +367,7 @@ export default function App() {
         hexDump: formatHexDump(rawBytes),
         protocolTag,
         decodedSummary,
+        spans: isText && hasStyling(spans) ? spans : undefined,
       };
 
       setLogs((prev) => [...prev.slice(-(settings.maxLogLines - 1)), entry]);
