@@ -122,6 +122,19 @@ export function decodeTextEncoding(bytes: Uint8Array, encoding: TextEncoding): s
   }
 }
 
+/**
+ * Makes decoded text readable: removes terminal escape sequences (colors, cursor
+ * movement, window titles) and control characters other than tab and line breaks. The
+ * original bytes stay untouched in the log entry for the hex view.
+ */
+export function stripControlSequences(text: string): string {
+  return text
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '') // ESC [ ... m : colors and cursor codes
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '') // ESC ] ... : window titles
+    .replace(/\x1b[^[\]]/g, '') // other two-byte escapes
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+}
+
 export interface DecodedProtocolResult {
   protocolName: string;
   valid: boolean;

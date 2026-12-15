@@ -26,6 +26,29 @@ test('isTextLike accepts tab/CR/LF, printable and UTF-8 bytes, rejects control b
   assert.equal(isTextLike(new Uint8Array([0x1b, 0x5b])), false);
 });
 
+test('isTextLike accepts log lines that carry color codes', () => {
+  // "[00:00:01.234] <inf> app: pkt_gap=0" + ESC[0m + LF, as a Zephyr logger sends it.
+  const line = new Uint8Array([...enc('[00:00:01.234] <inf> app: pkt_gap=0'), 0x1b, 0x5b, 0x30, 0x6d, 0x0a]);
+  assert.equal(isTextLike(line), true);
+  assert.equal(isTextLike(new Uint8Array([...enc('\x1b[31mERROR\x1b[0m boot failed')])), true);
+  // The escape sequence is cut at the end of the read.
+  assert.equal(isTextLike(new Uint8Array([...enc('[inf] ready '), 0x1b, 0x5b])), true);
+});
+
+test('isTextLike still rejects binary data', () => {
+  assert.equal(isTextLike(justFloatFrame(1.5, -2.25)), false);
+  assert.equal(isTextLike(new Uint8Array([0x01, 0x03, 0x02, 0x00, 0x7b, 0x38, 0xd9])), false);
+  assert.equal(isTextLike(new Uint8Array(64).fill(0x1b)), false);
+});
+
+test('a colored log line is shown as text, without the color codes', () => {
+  const line = new Uint8Array([...enc('[00:00:01.234] <inf> app: pkt_gap=0'), 0x1b, 0x5b, 0x30, 0x6d, 0x0a]);
+  const units = new RxFrameAssembler('auto').push(line);
+  assert.equal(units.length, 1);
+  assert.equal(units[0].kind, 'text');
+  assert.deepEqual(units[0].bytes, line);
+});
+
 test('splitTextLines cuts after each LF and returns an unterminated tail as remainder', () => {
   const { lines, remainder } = splitTextLines(enc('a\r\nb\nc'));
   assert.deepEqual(lines.map((l) => new TextDecoder().decode(l)), ['a\r\n', 'b\n']);

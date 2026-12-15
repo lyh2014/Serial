@@ -12,6 +12,7 @@ import {
   decodeBinaryTelemetryFrame,
   decodeModbusRtuFrame,
   findLogMatches,
+  stripControlSequences,
 } from './protocols';
 
 test('parseHexString handles spaced, prefixed, and continuous hex strings', () => {
@@ -103,6 +104,13 @@ test('decodeModbusRtuFrame validates CRC16 and decodes holding registers', () =>
   assert.ok(res);
   assert.equal(res.valid, true);
   assert.deepEqual(res.channels, { REG_0: 254, REG_1: 612 });
+});
+
+test('stripControlSequences removes color codes and stray control characters, keeps the text', () => {
+  assert.equal(stripControlSequences('[inf] app: pkt_gap=0\x1b[0m\n'), '[inf] app: pkt_gap=0\n');
+  assert.equal(stripControlSequences('\x1b[1;31m<err> timeout\x1b[0m\r\n'), '<err> timeout\r\n');
+  assert.equal(stripControlSequences('a\x1b]0;title\x07b\x00c\x7fd'), 'abcd');
+  assert.equal(stripControlSequences('temp=25.4\r\n\tok 中文'), 'temp=25.4\r\n\tok 中文');
 });
 
 test('findLogMatches supports plain, case-sensitive, and regex searches', () => {

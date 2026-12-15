@@ -22,13 +22,40 @@ const MAX_PENDING = 8192;
 
 const EMPTY = new Uint8Array(0);
 
-/** True when the bytes hold nothing but tab, CR, LF and printable characters. */
+/**
+ * True when the bytes are text. Tab, CR and LF belong to text, and so do terminal escape
+ * sequences such as ESC[0m: log lines from embedded firmware use them for colors. What is
+ * left must be nearly free of other control bytes; a few stray ones are tolerated.
+ */
 export function isTextLike(bytes: Uint8Array): boolean {
+  let control = 0;
+  let plain = 0;
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i];
-    if (b < 0x09 || (b > 0x0d && b < 0x20)) return false;
+    if (b === 0x1b) {
+      if (bytes[i + 1] === 0x5b) {
+        // ESC [ ... runs up to a final byte in 0x40-0x7e.
+        let end = i + 2;
+        while (end < bytes.length && bytes[end] < 0x40) end++;
+        if (end < bytes.length) {
+          i = end;
+          continue;
+        }
+        // The sequence is cut off at the end of the buffer.
+        control += 1;
+        break;
+      }
+      if (i + 1 < bytes.length && bytes[i + 1] !== 0x1b) {
+        i += 1; // a two-byte escape such as ESC M
+        continue;
+      }
+      control += 1;
+      continue;
+    }
+    plain += 1;
+    if ((b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) || b === 0x7f) control += 1;
   }
-  return true;
+  return control * 10 <= plain;
 }
 
 function concat(a: Uint8Array, b: Uint8Array): Uint8Array {

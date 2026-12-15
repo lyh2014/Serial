@@ -25,6 +25,7 @@ import {
   formatHexDump,
   parseHexString,
   parseTextLine,
+  stripControlSequences,
 } from './core/protocols';
 import { RxFrameAssembler, RxUnit } from './core/framer';
 import { getSerialApi, sameUsbDevice, SerialPortLike, usbInfoOf } from './core/webSerial';
@@ -311,7 +312,11 @@ export default function App() {
       setRxFrameCount((c) => c + 1);
 
       const isText = unit.kind === 'text';
-      let decodedText = decodeTextEncoding(rawBytes, settings.encoding).replace(/\r?\n$/, '');
+      // Log lines often end with a color code; it is not part of the message.
+      let decodedText = stripControlSequences(decodeTextEncoding(rawBytes, settings.encoding)).replace(
+        /\r?\n$/,
+        ''
+      );
       let protocolTag: string | undefined;
       let decodedSummary: string | undefined;
       let scriptError: string | undefined;
