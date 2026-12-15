@@ -15,6 +15,9 @@ import { ExtendedCommand, LogEntry, SearchMatch } from '../types/serial';
 import { bytesToHexString, findLogMatches } from '../core/protocols';
 import { layoutLine, LineMatch, TextStyle } from '../core/ansi';
 
+/** Keys that scroll the log when it has the focus. */
+const SCROLL_KEYS = ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '];
+
 function lineColorFor(entry: LogEntry, txEchoColor: string): string {
   switch (entry.direction) {
     case 'tx':
@@ -183,6 +186,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const findInputRef = useRef<HTMLInputElement>(null);
   const logContainerRef = useRef<HTMLDivElement>(null);
+  const programmaticScrollRef = useRef(false);
+  // Until this time, scroll events are taken as made by the user (after a wheel or key).
+  const userScrollUntilRef = useRef(0);
+  const scrollbarDragRef = useRef(false);
   const entryRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const visibleLogs = useMemo(() => {
@@ -236,14 +243,62 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   }, [activeMatchIdx, findOpen, searchResult.matches]);
 
-  // Auto-scroll to bottom on new logs
-  useEffect(() => {
-    if (!autoScroll || findOpen) return;
+  // Scroll to the newest line whenever one arrives. The key is the id of the last line,
+  // not the number of lines: once the log is full, each new line replaces the oldest one
+  // and the count never changes again.
+  const lastLogId = visibleLogs.length > 0 ? visibleLogs[visibleLogs.length - 1].id : null;
+  const scrollToBottom = useCallback(() => {
     const el = logContainerRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const before = el.scrollTop;
+    el.scrollTop = el.scrollHeight;
+    // The scroll event this causes is the app's own, not the user scrolling.
+    if (el.scrollTop !== before) programmaticScrollRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    if (autoScroll && !findOpen) scrollToBottom();
+  }, [lastLogId, autoScroll, findOpen, scrollToBottom]);
+
+  /**
+   * Scrolling up to read pauses following, so new lines do not pull the view back down;
+   * scrolling back to the bottom resumes it. Only scrolls the user made count: the view
+   * can also move when old lines are dropped, and that must not pause or resume anything.
+   */
+  const isAtBottom = (el: HTMLDivElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+
+  const handleLogScroll = () => {
+    if (programmaticScrollRef.current) {
+      programmaticScrollRef.current = false;
+      return;
     }
-  }, [visibleLogs.length, autoScroll, findOpen]);
+    const el = logContainerRef.current;
+    if (!el) return;
+    const byUser = scrollbarDragRef.current || performance.now() < userScrollUntilRef.current;
+    if (byUser) setAutoScroll(isAtBottom(el));
+  };
+
+  // A wheel notch or a scrolling key moves the view right away; if nothing follows within
+  // this window there was no movement (already at the top or the bottom).
+  const markUserScroll = useCallback(() => {
+    userScrollUntilRef.current = performance.now() + 400;
+  }, []);
+
+  const handleLogPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const el = logContainerRef.current;
+    if (!el) return;
+    // The scrollbar sits at the right edge of the element.
+    if (e.clientX > el.getBoundingClientRect().right - 20) {
+      scrollbarDragRef.current = true;
+      window.addEventListener(
+        'pointerup',
+        () => {
+          scrollbarDragRef.current = false;
+        },
+        { once: true }
+      );
+    }
+  };
 
   // Global keyboard shortcuts inside Terminal view (Ctrl+F, Ctrl+L, Ctrl+S, Esc)
   useEffect(() => {
@@ -430,6 +485,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           <button
             type="button"
             onClick={() => setAutoScroll((v) => !v)}
+            aria-label="滚屏"
+            title="跟随最新数据：滚到最底部显示新到的数据；向上滚动查看历史时自动暂停"
             aria-pressed={autoScroll}
             className={`h-6 px-2 rounded border flex items-center gap-1 text-[11px] cursor-pointer whitespace-nowrap ${
               autoScroll
@@ -544,7 +601,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         ref={logContainerRef}
         data-testid="serial-log-stream"
         tabIndex={0}
+        onScroll={handleLogScroll}
+        onWheel={markUserScroll}
+        onPointerDown={handleLogPointerDown}
         onKeyDown={(e) => {
+          if (SCROLL_KEYS.includes(e.key)) markUserScroll();
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
             e.preventDefault();
             const range = document.createRange();
