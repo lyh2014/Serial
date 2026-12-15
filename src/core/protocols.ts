@@ -127,6 +127,8 @@ export interface DecodedProtocolResult {
   valid: boolean;
   channels: Record<string, number>;
   decodedSummary?: string;
+  /** Bytes of this frame inside the buffer it was decoded from (binary protocols only). */
+  rawBytes?: Uint8Array;
 }
 
 /**
@@ -232,6 +234,7 @@ export function decodeJustFloatStream(buffer: Uint8Array): {
           valid: true,
           channels,
           decodedSummary: `JustFloat [${channelCount}x float32]`,
+          rawBytes: buffer.slice(frameStart, i + 4),
         });
       }
       frameStart = i + 4;
@@ -285,6 +288,7 @@ export function decodeBinaryTelemetryFrame(buffer: Uint8Array): {
         protocolName: 'AA55-Frame',
         valid,
         channels: valid ? channels : {},
+        rawBytes: slice,
         decodedSummary: `AA55 CMD=0x${cmd.toString(16).padStart(2, '0').toUpperCase()} LEN=${len} ${
           valid ? 'CRC:OK' : `CRC:ERR(${actualChecksum.toString(16)}!=${expectedChecksum.toString(16)})`
         }`,
@@ -337,45 +341,23 @@ export function decodeModbusRtuFrame(bytes: Uint8Array): DecodedProtocolResult |
   };
 }
 
-export function parseProtocolPacket(
-  protocolId: ProtocolParserId,
-  textLine: string,
-  rawBytes: Uint8Array
-): DecodedProtocolResult | null {
-  if (protocolId === 'raw') return null;
-
+/**
+ * Decodes one text line. Binary protocols are not handled here: their frames are decoded
+ * while the byte stream is being cut into frames (see RxFrameAssembler).
+ */
+export function parseTextLine(protocolId: ProtocolParserId, textLine: string): DecodedProtocolResult | null {
   if (protocolId === 'firewater') {
     return decodeFireWaterLine(textLine);
   }
   if (protocolId === 'keyvalue') {
     return decodeKeyValueLine(textLine);
   }
-  if (protocolId === 'justfloat') {
-    const res = decodeJustFloatStream(rawBytes);
-    return res.frames[0] ?? null;
-  }
-  if (protocolId === 'binary-aa55') {
-    const res = decodeBinaryTelemetryFrame(rawBytes);
-    return res.frames[0] ?? null;
-  }
-  if (protocolId === 'modbus-rtu') {
-    return decodeModbusRtuFrame(rawBytes);
-  }
-
-  // 'auto': try binary protocols first if non-printable bytes dominate, then text protocols
-  const jf = decodeJustFloatStream(rawBytes);
-  if (jf.frames.length > 0) return jf.frames[0];
-
-  const aa55 = decodeBinaryTelemetryFrame(rawBytes);
-  if (aa55.frames.length > 0) return aa55.frames[0];
+  if (protocolId !== 'auto') return null;
 
   const fw = decodeFireWaterLine(textLine);
   if (fw) return fw;
 
-  const kv = decodeKeyValueLine(textLine);
-  if (kv) return kv;
-
-  return null;
+  return decodeKeyValueLine(textLine);
 }
 
 /**

@@ -15,6 +15,7 @@ import {
   ModemSignals,
   ScriptPlugin,
   SerialConnectionConfig,
+  SerialPortInfo,
   WaveformChannel,
 } from './types/serial';
 import {
@@ -23,17 +24,19 @@ import {
   encodeText,
   formatHexDump,
   parseHexString,
-  parseProtocolPacket,
+  parseTextLine,
 } from './core/protocols';
+import { RxFrameAssembler, RxUnit } from './core/framer';
+import { getSerialApi, sameUsbDevice, SerialPortLike, usbInfoOf } from './core/webSerial';
 import { DEFAULT_PLUGINS, runRxPlugin, runTxPlugin } from './core/pluginEngine';
 import {
   buildSimulatedEchoReply,
   createNextSimulatedPacket,
-  createSeedLogEntries,
   DEFAULT_EXTENDED_COMMANDS,
 } from './core/simulator';
 
 const WAVEFORM_COLORS = ['#F59E0B', '#38BDF8', '#10B981', '#A78BFA', '#FB7185', '#FACC15'];
+const EMPTY_BYTES = new Uint8Array(0);
 
 function formatNowTimestamp(): string {
   const d = new Date();
@@ -44,34 +47,12 @@ function unescapeControlChars(input: string): string {
   return input.replace(/\\r/g, '\r').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
 }
 
-function createInitialWaveformChannels(): WaveformChannel[] {
-  const defs = [
-    { id: 'Coil_X_mA', name: 'Coil_X_mA', color: WAVEFORM_COLORS[0], paneId: 'pane-0' },
-    { id: 'Coil_Y_mA', name: 'Coil_Y_mA', color: WAVEFORM_COLORS[1], paneId: 'pane-0' },
-    { id: 'Coil_Z_mA', name: 'Coil_Z_mA', color: WAVEFORM_COLORS[2], paneId: 'pane-0' },
-  ];
-  return defs.map((d, chIdx) => {
-    const pts: { x: number; y: number }[] = [];
-    for (let i = 0; i < 180; i++) {
-      const t = i * 0.14;
-      const val =
-        chIdx === 0
-          ? Math.sin(t) * 380 + Math.cos(t * 3.1) * 45
-          : chIdx === 1
-            ? Math.cos(t * 0.9) * 310 + Math.sin(t * 2.4) * 30
-            : Math.sin(t * 0.5 + 1.1) * 240;
-      pts.push({ x: i, y: Number(val.toFixed(2)) });
-    }
-    const ys = pts.map((p) => p.y);
-    return {
-      ...d,
-      visible: true,
-      latestValue: ys[ys.length - 1],
-      minValue: Math.min(...ys),
-      maxValue: Math.max(...ys),
-      points: pts,
-    };
-  });
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function formatPortSettings(config: SerialConnectionConfig): string {
+  return `${config.baudRate}, ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}`;
 }
 
 export default function App() {
@@ -99,9 +80,11 @@ export default function App() {
     };
   });
 
+  // Nothing is selected until the first enumeration: the app must never look connected to
+  // a port it has not actually found.
   const [config, setConfig] = useState<SerialConnectionConfig>({
-    portName: 'COM17',
-    transport: 'sim-nrf',
+    portName: '',
+    transport: 'serial',
     baudRate: 115200,
     customBaudRate: false,
     dataBits: 8,
@@ -115,6 +98,9 @@ export default function App() {
   });
 
   const [isConnected, setIsConnected] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
+  const [serialPorts, setSerialPorts] = useState<SerialPortInfo[]>([]);
+  const [isRefreshingPorts, setIsRefreshingPorts] = useState(false);
   const [modemSignals, setModemSignals] = useState<ModemSignals>({
     ri: false,
     dsr: false,
@@ -170,15 +156,15 @@ export default function App() {
     return DEFAULT_EXTENDED_COMMANDS;
   });
 
-  // Logs & Counters
-  const [logs, setLogs] = useState<LogEntry[]>(() => createSeedLogEntries());
-  const [txByteCount, setTxByteCount] = useState(4);
-  const [rxByteCount, setRxByteCount] = useState(19801);
-  const [rxFrameCount, setRxFrameCount] = useState(94);
+  // Logs & Counters (start empty; simulators only produce data once their port is opened)
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [txByteCount, setTxByteCount] = useState(0);
+  const [rxByteCount, setRxByteCount] = useState(0);
+  const [rxFrameCount, setRxFrameCount] = useState(0);
 
   // Waveform state
-  const [channels, setChannels] = useState<WaveformChannel[]>(() => createInitialWaveformChannels());
-  const sampleCursorRef = useRef(180);
+  const [channels, setChannels] = useState<WaveformChannel[]>([]);
+  const sampleCursorRef = useRef(0);
 
   // Batch execution state
   const [isBatchRunning, setIsBatchRunning] = useState(false);
@@ -186,13 +172,35 @@ export default function App() {
   const batchStopRef = useRef(false);
 
   // Web Serial refs
-  const webSerialPortRef = useRef<{
-    close: () => Promise<void>;
-    writable?: WritableStream<Uint8Array>;
-    readable?: ReadableStream<Uint8Array>;
-  } | null>(null);
+  const webSerialPortRef = useRef<SerialPortLike | null>(null);
   const webSerialReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  // Which USB device the open port belongs to; needed to find it again after a drop.
+  const serialIdentityRef = useRef<{ portName: string; info: { usbVendorId?: number; usbProductId?: number } } | null>(
+    null
+  );
+  // Bumped on every open and close, so a read loop can tell whether it is still current.
+  const serialConnIdRef = useRef(0);
+  const reconnectRef = useRef<{
+    portName: string;
+    info: { usbVendorId?: number; usbProductId?: number };
+    attempts: number;
+  } | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
   const simTickRef = useRef(0);
+
+  // Receive pipeline. Reads are grouped by idle gap, then cut into lines / frames.
+  const frameAssemblerRef = useRef(new RxFrameAssembler(config.protocolParser));
+  const rxAccRef = useRef<Uint8Array>(EMPTY_BYTES);
+  const rxHoldTimerRef = useRef<number | null>(null);
+  const rxHoldStartRef = useRef(0);
+  const rxLineTimerRef = useRef<number | null>(null);
+  // Latest callbacks and settings, for code that runs outside the render that created it.
+  const processRxUnitRef = useRef<(unit: RxUnit) => void>(() => {});
+  const serialLostHandlerRef = useRef<(portName: string, err: unknown) => Promise<void>>(async () => {});
+  const reconnectAttemptRef = useRef<() => Promise<void>>(async () => {});
+  const isPausedRef = useRef(isPaused);
+  const frameBreakRef = useRef({ on: autoFrameBreak, ms: frameBreakMs });
+  const autoReconnectRef = useRef(autoReconnect);
 
   // Persist user preferences, plugins, commands
   useEffect(() => {
@@ -294,26 +302,28 @@ export default function App() {
     [settings.maxLogLines]
   );
 
-  const handleIncomingPacket = useCallback(
-    (rawBytes: Uint8Array) => {
+  // One thing to display: a text line, a decoded binary frame or an undecodable chunk.
+  const processRxUnit = useCallback(
+    (unit: RxUnit) => {
+      const rawBytes = unit.bytes;
       if (rawBytes.length === 0) return;
 
-      setRxByteCount((c) => c + rawBytes.length);
       setRxFrameCount((c) => c + 1);
 
-      if (isPaused) return;
-
+      const isText = unit.kind === 'text';
       let decodedText = decodeTextEncoding(rawBytes, settings.encoding).replace(/\r?\n$/, '');
       let protocolTag: string | undefined;
       let decodedSummary: string | undefined;
+      let scriptError: string | undefined;
 
       // 1. Run active RX JS plugin if enabled
       if (activeRxPlugin) {
         const res = runRxPlugin(activeRxPlugin, rawBytes, decodedText);
         if (res.error) {
-          decodedSummary = `脚本错误: ${res.error}`;
+          scriptError = `脚本错误: ${res.error}`;
         } else {
-          if (res.writtenText.length > 0) {
+          // Only a text line can be replaced by plugin output; binary frames keep their hex form.
+          if (res.writtenText.length > 0 && isText) {
             decodedText = res.writtenText.join('\n');
           }
           if (res.protocolTag) {
@@ -329,29 +339,25 @@ export default function App() {
         }
       }
 
-      // 2. Run built-in multi-protocol parser
-      const parsed = parseProtocolPacket(config.protocolParser, decodedText, rawBytes);
+      // 2. Decode. Binary frames were decoded while being framed; text lines go through
+      //    the text parsers. The frame assembler already ran the binary decoders.
+      const parsed = unit.kind === 'binary' ? unit.decoded : parseTextLine(config.protocolParser, decodedText);
       if (parsed) {
         protocolTag = protocolTag ?? parsed.protocolName;
-        decodedSummary = parsed.decodedSummary ?? decodedSummary;
+        decodedSummary = scriptError ?? parsed.decodedSummary;
         if (Object.keys(parsed.channels).length > 0) {
           appendWaveformSamples(parsed.channels);
         }
+      } else if (scriptError) {
+        decodedSummary = scriptError;
       }
-
-      // If pure binary packet with non-printable chars (e.g. JustFloat / Modbus), show concise hex preview in text mode
-      const hasControlBytes = rawBytes.some((b) => b < 0x09 || (b > 0x0d && b < 0x20));
-      const displayText =
-        hasControlBytes && decodedText.replace(/[^\x20-\x7e]/g, '').length < rawBytes.length / 2
-          ? `[BIN ${rawBytes.length}B] ${bytesToHexString(rawBytes)}`
-          : decodedText;
 
       const entry: LogEntry = {
         id: `rx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         timestamp: formatNowTimestamp(),
         direction: 'rx',
         rawBytes,
-        text: displayText,
+        text: isText ? decodedText : `[BIN ${rawBytes.length}B] ${bytesToHexString(rawBytes)}`,
         hexDump: formatHexDump(rawBytes),
         protocolTag,
         decodedSummary,
@@ -359,32 +365,335 @@ export default function App() {
 
       setLogs((prev) => [...prev.slice(-(settings.maxLogLines - 1)), entry]);
     },
-    [
-      isPaused,
-      settings.encoding,
-      settings.maxLogLines,
-      activeRxPlugin,
-      config.protocolParser,
-      appendWaveformSamples,
-    ]
+    [settings.encoding, settings.maxLogLines, activeRxPlugin, config.protocolParser, appendWaveformSamples]
   );
 
-  const disconnectPort = useCallback(async () => {
-    try {
-      await webSerialReaderRef.current?.cancel();
-      webSerialReaderRef.current = null;
-      await webSerialPortRef.current?.close();
-      webSerialPortRef.current = null;
-      if (window.desktopBridge && (config.transport === 'tcp-client' || config.transport === 'udp')) {
-        await window.desktopBridge.netDisconnect();
+  /**
+   * Displays units. An incomplete line or frame keeps waiting for its rest: the next read
+   * of a line that was merely split arrives within one more frame-break period, and that
+   * read is itself only framed after another period, so the wait is three periods. A tail
+   * that is already waiting keeps its deadline: new bytes extend it but never push it
+   * back, so a stream that never pauses cannot keep a line waiting forever.
+   */
+  const emitRxUnits = useCallback((units: RxUnit[], freshTail: boolean) => {
+    for (const unit of units) {
+      processRxUnitRef.current(unit);
+    }
+
+    const assembler = frameAssemblerRef.current;
+    if (!freshTail && rxLineTimerRef.current !== null) return;
+    if (rxLineTimerRef.current !== null) {
+      window.clearTimeout(rxLineTimerRef.current);
+      rxLineTimerRef.current = null;
+    }
+    if (!assembler.hasPending) return;
+    rxLineTimerRef.current = window.setTimeout(() => {
+      rxLineTimerRef.current = null;
+      for (const unit of assembler.flush()) {
+        processRxUnitRef.current(unit);
       }
+    }, Math.max(50, frameBreakRef.current.ms * 3));
+  }, []);
+
+  // Hands the buffered bytes to the frame assembler.
+  const flushRxBuffer = useCallback(() => {
+    if (rxHoldTimerRef.current !== null) {
+      window.clearTimeout(rxHoldTimerRef.current);
+      rxHoldTimerRef.current = null;
+    }
+    const chunk = rxAccRef.current;
+    rxAccRef.current = EMPTY_BYTES;
+    rxHoldStartRef.current = 0;
+    if (chunk.length === 0) return;
+    const assembler = frameAssemblerRef.current;
+    const wasWaiting = assembler.hasPending;
+    const units = assembler.push(chunk);
+    // A new tail starts when nothing was waiting before, or when what was waiting was
+    // completed and displayed and the chunk left a different tail behind.
+    emitRxUnits(units, !wasWaiting || units.length > 0);
+  }, [emitRxUnits]);
+
+  // Discards bytes that are only partly received. Called when the port closes, the parser
+  // changes or display is paused, so half a line is never joined to later data.
+  const clearRxPipeline = useCallback(() => {
+    if (rxHoldTimerRef.current !== null) {
+      window.clearTimeout(rxHoldTimerRef.current);
+      rxHoldTimerRef.current = null;
+    }
+    if (rxLineTimerRef.current !== null) {
+      window.clearTimeout(rxLineTimerRef.current);
+      rxLineTimerRef.current = null;
+    }
+    rxAccRef.current = EMPTY_BYTES;
+    rxHoldStartRef.current = 0;
+    frameAssemblerRef.current.clear();
+  }, []);
+
+  /**
+   * Entry point for every received byte, from a real port, a socket or a simulator.
+   * With auto frame break on, reads that follow each other within the timeout are grouped
+   * into one chunk before framing; otherwise each read is a chunk of its own.
+   */
+  const ingressRx = useCallback(
+    (bytes: Uint8Array) => {
+      if (bytes.length === 0) return;
+      setRxByteCount((c) => c + bytes.length);
+      if (isPausedRef.current) return;
+
+      const frameBreak = frameBreakRef.current;
+      const held = rxAccRef.current;
+      if (held.length === 0) {
+        rxAccRef.current = bytes;
+      } else {
+        const merged = new Uint8Array(held.length + bytes.length);
+        merged.set(held, 0);
+        merged.set(bytes, held.length);
+        rxAccRef.current = merged;
+      }
+
+      if (!frameBreak.on) {
+        flushRxBuffer();
+        return;
+      }
+      const now = performance.now();
+      if (rxHoldStartRef.current === 0) rxHoldStartRef.current = now;
+      // A stream that never pauses still has to be shown: do not wait for a gap forever.
+      const maxHoldMs = Math.max(60, frameBreak.ms * 4);
+      if (rxAccRef.current.length >= 8192 || now - rxHoldStartRef.current >= maxHoldMs) {
+        flushRxBuffer();
+        return;
+      }
+      if (rxHoldTimerRef.current !== null) {
+        window.clearTimeout(rxHoldTimerRef.current);
+      }
+      rxHoldTimerRef.current = window.setTimeout(() => flushRxBuffer(), frameBreak.ms);
+    },
+    [flushRxBuffer]
+  );
+
+  // A reconnect attempt in progress is cancelled by closing the port or starting a new open.
+  const stopReconnect = useCallback(() => {
+    reconnectRef.current = null;
+    if (reconnectTimerRef.current !== null) {
+      window.clearInterval(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    setIsReconnecting(false);
+  }, []);
+
+  const closeSerialPort = useCallback(async () => {
+    // Bumping the id tells the read loop that this close was requested, not a fault.
+    serialConnIdRef.current += 1;
+    const reader = webSerialReaderRef.current;
+    webSerialReaderRef.current = null;
+    const port = webSerialPortRef.current;
+    webSerialPortRef.current = null;
+    try {
+      await reader?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    try {
+      await port?.close();
     } catch {
       // ignore close errors
     }
+  }, []);
+
+  const disconnectPort = useCallback(async () => {
+    const isSerial = config.transport === 'serial';
+    stopReconnect();
+    if (isSerial) {
+      await closeSerialPort();
+    }
+    clearRxPipeline();
+    if (window.desktopBridge && (config.transport === 'tcp-client' || config.transport === 'udp')) {
+      await window.desktopBridge.netDisconnect();
+    }
     setIsConnected(false);
     setModemSignals({ ri: false, dsr: false, cts: false });
-    appendSystemLog(`[系统] 已关闭端口 ${config.portName}`);
-  }, [appendSystemLog, config.portName, config.transport]);
+    appendSystemLog(`[系统] 已关闭${isSerial ? '串口' : '端口'} ${config.portName}`);
+  }, [appendSystemLog, closeSerialPort, config.portName, config.transport, clearRxPipeline, stopReconnect]);
+
+  const startSerialReadLoop = useCallback(
+    (port: SerialPortLike, portName: string) => {
+      const connId = serialConnIdRef.current;
+      if (!port.readable) {
+        void serialLostHandlerRef.current(portName, new Error('串口不可读'));
+        return;
+      }
+      const reader = port.readable.getReader();
+      webSerialReaderRef.current = reader;
+      (async () => {
+        let failure: unknown = null;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) ingressRx(value);
+          }
+        } catch (err) {
+          failure = err;
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore release errors
+          }
+          if (webSerialReaderRef.current === reader) webSerialReaderRef.current = null;
+          // A requested close has already bumped the id; only an unexpected end gets here.
+          if (serialConnIdRef.current === connId) {
+            void serialLostHandlerRef.current(portName, failure);
+          }
+        }
+      })();
+    },
+    [ingressRx]
+  );
+
+  const openSerialPort = useCallback(
+    async (port: SerialPortLike, portName: string, quiet: boolean) => {
+      await port.open({
+        baudRate: config.baudRate,
+        dataBits: config.dataBits,
+        stopBits: config.stopBits,
+        parity: config.parity,
+      });
+      webSerialPortRef.current = port;
+      serialIdentityRef.current = { portName, info: usbInfoOf(port) };
+      serialConnIdRef.current += 1;
+      try {
+        await port.setSignals({ dataTerminalReady: config.dtr, requestToSend: config.rts });
+      } catch {
+        // Some adapters reject modem signals; data transfer still works.
+      }
+      clearRxPipeline();
+      setIsConnected(true);
+      if (!quiet) {
+        appendSystemLog(`[系统] 已连接串口 ${portName} (${formatPortSettings(config)})`);
+      }
+      startSerialReadLoop(port, portName);
+    },
+    [appendSystemLog, config, clearRxPipeline, startSerialReadLoop]
+  );
+
+  /**
+   * Reopens a port that dropped without a click, so without the chooser. Only ports this
+   * app was granted before are reachable that way, so the device is identified by its USB
+   * vendor and product id, and only when that id is unambiguous.
+   */
+  const reconnectAttempt = useCallback(async () => {
+    const rec = reconnectRef.current;
+    const api = getSerialApi();
+    const bridge = window.desktopBridge;
+    if (!rec || !api || !bridge) return;
+    if (rec.attempts >= 40) {
+      stopReconnect();
+      appendSystemLog('[自动重连] 等待设备重新接入超时，请手动点击“打开”', 'err');
+      return;
+    }
+    rec.attempts += 1;
+    try {
+      const matches = (await bridge.getSerialPorts()).filter((p) => sameUsbDevice(p, rec.info));
+      if (matches.length === 0) return; // not plugged back in yet
+      if (matches.length > 1) {
+        stopReconnect();
+        appendSystemLog('[自动重连] 发现多个相同型号的串口，无法确定是哪一个，请手动选择后打开', 'err');
+        return;
+      }
+      const portName = matches[0].portName;
+      for (const candidate of await api.getPorts()) {
+        if (!sameUsbDevice(usbInfoOf(candidate), rec.info)) continue;
+        try {
+          await openSerialPort(candidate, portName, true);
+        } catch {
+          continue; // this granted port is not the one that came back
+        }
+        if (reconnectRef.current !== rec) {
+          // Reconnect was cancelled while opening: do not leave the port open.
+          await closeSerialPort();
+          return;
+        }
+        stopReconnect();
+        if (portName !== rec.portName) {
+          setConfig((prev) => (prev.transport === 'serial' ? { ...prev, portName } : prev));
+        }
+        appendSystemLog(`[系统] 已自动重新连接 ${portName}`);
+        return;
+      }
+    } catch {
+      // try again on the next tick
+    }
+  }, [appendSystemLog, closeSerialPort, openSerialPort, stopReconnect]);
+
+  const handleSerialLost = useCallback(
+    async (portName: string, err: unknown) => {
+      await closeSerialPort();
+      clearRxPipeline();
+      setIsConnected(false);
+      setModemSignals({ ri: false, dsr: false, cts: false });
+      appendSystemLog(
+        `[串口断开] ${portName}${err ? `: ${describeError(err)}` : '（设备已移除或连接中断）'}`,
+        'err'
+      );
+      stopReconnect();
+      const identity = serialIdentityRef.current;
+      if (!autoReconnectRef.current) {
+        appendSystemLog('[系统] 自动重连已关闭，请手动点击“打开”重新连接');
+        return;
+      }
+      if (!identity || identity.info.usbVendorId === undefined) {
+        appendSystemLog('[系统] 该串口不支持自动重连，请手动点击“打开”重新连接');
+        return;
+      }
+      reconnectRef.current = { portName: identity.portName, info: identity.info, attempts: 0 };
+      setIsReconnecting(true);
+      appendSystemLog(`[系统] 正在自动重连 ${identity.portName}…`);
+      reconnectTimerRef.current = window.setInterval(() => {
+        void reconnectAttemptRef.current();
+      }, 1500);
+      void reconnectAttemptRef.current();
+    },
+    [appendSystemLog, closeSerialPort, clearRxPipeline, stopReconnect]
+  );
+
+  /** Finds the serial ports currently attached. Must run inside a click. */
+  const enumerateSerialPorts = useCallback(async () => {
+    const api = getSerialApi();
+    const bridge = window.desktopBridge;
+    if (!api || !bridge) return;
+    await bridge.serialSetChoice(null);
+    try {
+      // Enumerating cancels the request, which makes requestPort reject. That is expected.
+      const port = await api.requestPort();
+      await port.close();
+    } catch {
+      // expected
+    }
+    const list = await bridge.getSerialPorts();
+    setSerialPorts(list);
+    // Keep a real port selected whenever one exists.
+    setConfig((prev) =>
+      prev.transport === 'serial' && !list.some((p) => p.portName === prev.portName)
+        ? { ...prev, portName: list[0]?.portName ?? '' }
+        : prev
+    );
+  }, []);
+
+  const refreshSerialPorts = useCallback(async () => {
+    setIsRefreshingPorts(true);
+    try {
+      await enumerateSerialPorts();
+      const list = await window.desktopBridge?.getSerialPorts();
+      if (list && list.length === 0) {
+        appendSystemLog('[提示] 未发现串口。请连接设备、确认驱动已安装后再次刷新', 'err');
+      }
+    } catch (err) {
+      appendSystemLog(`[刷新串口失败] ${describeError(err)}`, 'err');
+    } finally {
+      setIsRefreshingPorts(false);
+    }
+  }, [appendSystemLog, enumerateSerialPorts]);
 
   const handleToggleConnect = useCallback(async () => {
     if (isConnected) {
@@ -392,65 +701,47 @@ export default function App() {
       return;
     }
 
-    if (config.transport === 'web-serial') {
-      const nav = navigator as Navigator & {
-        serial?: {
-          requestPort: () => Promise<{
-            open: (opts: {
-              baudRate: number;
-              dataBits: number;
-              parity: string;
-              stopBits: number;
-            }) => Promise<void>;
-            close: () => Promise<void>;
-            readable?: ReadableStream<Uint8Array>;
-            writable?: WritableStream<Uint8Array>;
-          }>;
-        };
-      };
-      if (!nav.serial) {
-        appendSystemLog(
-          '[提示] 当前浏览器或预览沙箱不支持 Web Serial API，请切换到 Chromium/Edge 桌面端或使用内置 COM17 / FireWater / JustFloat / Modbus 仿真端口。',
-          'err'
-        );
+    if (isReconnecting) {
+      stopReconnect();
+      appendSystemLog('[系统] 已取消自动重连');
+      return;
+    }
+
+    if (config.transport === 'serial') {
+      const api = getSerialApi();
+      if (!api) {
+        appendSystemLog('[提示] 当前运行环境不支持 Web Serial，无法打开真实串口。', 'err');
         return;
       }
-      try {
-        const port = await nav.serial.requestPort();
-        await port.open({
-          baudRate: config.baudRate,
-          dataBits: config.dataBits,
-          parity: config.parity,
-          stopBits: config.stopBits,
-        });
-        webSerialPortRef.current = port;
-        setIsConnected(true);
-        setModemSignals({ ri: false, dsr: true, cts: true });
-        appendSystemLog(`[系统] 已通过 Web Serial 连接实体端口 (${config.baudRate} bps)`);
+      const bridge = window.desktopBridge;
+      let portName = config.portName;
+      let byName = true;
+      if (bridge) {
+        // In the desktop app the port is chosen by name. A name the main process has not
+        // seen means "take the first port that is attached right now".
+        const known = await bridge.getSerialPorts();
+        byName = Boolean(portName) && known.some((p) => p.portName === portName);
+        await bridge.serialSetChoice(byName ? portName : '');
+      } else {
+        // In a plain browser the browser's own chooser is shown.
+        portName = portName || '串口';
+      }
 
-        if (port.readable) {
-          const reader = port.readable.getReader();
-          webSerialReaderRef.current = reader;
-          (async () => {
-            try {
-              while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                if (value) handleIncomingPacket(value);
-              }
-            } catch (err) {
-              appendSystemLog(
-                `[串口断开] ${err instanceof Error ? err.message : String(err)}`,
-                'err'
-              );
-            } finally {
-              setIsConnected(false);
-            }
-          })();
+      try {
+        const port = await api.requestPort();
+        if (!byName) {
+          portName = (await bridge?.getSerialPorts())?.[0]?.portName || portName || '串口';
+          if (portName !== config.portName) {
+            setConfig((prev) => (prev.transport === 'serial' ? { ...prev, portName } : prev));
+          }
         }
+        await openSerialPort(port, portName, false);
       } catch (err) {
+        const notFound = bridge && err instanceof Error && err.name === 'NotFoundError';
         appendSystemLog(
-          `[连接取消] ${err instanceof Error ? err.message : '未选择物理串口'}`,
+          notFound
+            ? `[打开失败] 未找到串口 ${portName || ''}，它可能已被占用、已拔出或正被其他程序使用。请点击端口右侧的刷新按钮后重试`
+            : `[打开失败] ${portName}: ${describeError(err)}`,
           'err'
         );
       }
@@ -473,19 +764,90 @@ export default function App() {
       return;
     }
 
-    // Simulated COM / TCP / UDP port
+    // Simulator: the port name itself says SIM so the log cannot be mistaken for hardware.
     setIsConnected(true);
     setModemSignals({ ri: false, dsr: true, cts: true });
     appendSystemLog(
-      `[系统] 已打开 ${config.portName} (${config.baudRate}, ${config.dataBits}${config.parity[0].toUpperCase()}${config.stopBits}) · 解析模式: ${config.protocolParser}`
+      `[仿真] 已打开模拟端口 ${config.portName} (${formatPortSettings(config)}) · 解析模式: ${config.protocolParser} · 以下为模拟数据，不是真实串口`
     );
-  }, [isConnected, disconnectPort, config, appendSystemLog, handleIncomingPacket]);
+  }, [
+    isConnected,
+    isReconnecting,
+    config,
+    disconnectPort,
+    stopReconnect,
+    openSerialPort,
+    appendSystemLog,
+  ]);
+
+  // Code that runs from timers and read loops reads the latest state through these refs.
+  useEffect(() => {
+    processRxUnitRef.current = processRxUnit;
+    serialLostHandlerRef.current = handleSerialLost;
+    reconnectAttemptRef.current = reconnectAttempt;
+    isPausedRef.current = isPaused;
+    frameBreakRef.current = { on: autoFrameBreak, ms: frameBreakMs };
+    autoReconnectRef.current = autoReconnect;
+  });
+
+  // A new protocol parser or a pause makes bytes that were still being framed unreliable.
+  useEffect(() => {
+    frameAssemblerRef.current.setProtocol(config.protocolParser);
+    clearRxPipeline();
+  }, [config.protocolParser, clearRxPipeline, isPaused]);
+
+  // The main process reports the port list after every enumeration.
+  useEffect(() => {
+    return window.desktopBridge?.onSerialPorts(setSerialPorts);
+  }, []);
+
+  // Apply DTR / RTS to the open port, on connect and whenever the buttons are toggled.
+  useEffect(() => {
+    const port = webSerialPortRef.current;
+    if (!isConnected || config.transport !== 'serial' || !port) return;
+    port.setSignals({ dataTerminalReady: config.dtr, requestToSend: config.rts }).catch(() => {
+      // Some adapters reject modem signals.
+    });
+  }, [isConnected, config.transport, config.dtr, config.rts]);
+
+  // Show the real modem lines of the open port instead of fixed values.
+  useEffect(() => {
+    const port = webSerialPortRef.current;
+    if (!isConnected || config.transport !== 'serial' || !port) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const signals = await port.getSignals();
+        if (!active) return;
+        setModemSignals({
+          ri: Boolean(signals.ringIndicator),
+          dsr: Boolean(signals.dataSetReady),
+          cts: Boolean(signals.clearToSend),
+        });
+      } catch {
+        // the read loop reports a port that has gone away
+      }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isConnected, config.transport]);
+
+  // Tell a first-time user where the real ports are.
+  useEffect(() => {
+    appendSystemLog('[提示] 真实串口显示在“端口名”下拉框的“串口”一组，点击右侧刷新按钮检测');
+    // Shown once per launch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Subscribe to Electron native TCP/UDP incoming data and status events
   useEffect(() => {
     if (!window.desktopBridge) return;
     const unsubData = window.desktopBridge.onNetData((bytes) => {
-      handleIncomingPacket(bytes);
+      ingressRx(bytes);
     });
     const unsubStatus = window.desktopBridge.onNetStatus((status) => {
       appendSystemLog(`[网络] ${status.message}`, status.connected ? 'sys' : 'err');
@@ -498,27 +860,28 @@ export default function App() {
       unsubData();
       unsubStatus();
     };
-  }, [handleIncomingPacket, appendSystemLog]);
+  }, [ingressRx, appendSystemLog]);
 
   // Sync window always-on-top state in Electron desktop app
   useEffect(() => {
     window.desktopBridge?.setAlwaysOnTop(settings.alwaysOnTopHint);
   }, [settings.alwaysOnTopHint]);
 
-  // Streaming simulation loop when connected on simulated ports
+  // Streaming simulation loop when connected to a simulator. Real ports and sockets deliver
+  // their data themselves and must never be mixed with simulated data.
   useEffect(() => {
     const isNativeDesktopNet =
       Boolean(window.desktopBridge) &&
       (config.transport === 'tcp-client' || config.transport === 'udp');
-    if (!isConnected || config.transport === 'web-serial' || isNativeDesktopNet) return;
+    if (!isConnected || config.transport === 'serial' || isNativeDesktopNet) return;
     const intervalMs = config.transport === 'sim-pid' || config.transport === 'sim-justfloat' ? 75 : 160;
     const timer = window.setInterval(() => {
       simTickRef.current += 1;
       const pkt = createNextSimulatedPacket(config.transport, simTickRef.current);
-      handleIncomingPacket(pkt.bytes);
+      ingressRx(pkt.bytes);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isConnected, config.transport, handleIncomingPacket]);
+  }, [isConnected, config.transport, ingressRx]);
 
   const sendPayload = useCallback(
     async (rawPayload: string, overrideHex?: boolean) => {
@@ -548,17 +911,15 @@ export default function App() {
         }
       }
 
-      // Write to Web Serial if connected physically
-      if (isConnected && config.transport === 'web-serial' && webSerialPortRef.current?.writable) {
+      // Write to the real serial port
+      if (isConnected && config.transport === 'serial' && webSerialPortRef.current?.writable) {
+        const writer = webSerialPortRef.current.writable.getWriter();
         try {
-          const writer = webSerialPortRef.current.writable.getWriter();
           await writer.write(bytes);
-          writer.releaseLock();
         } catch (err) {
-          appendSystemLog(
-            `[写入失败] ${err instanceof Error ? err.message : String(err)}`,
-            'err'
-          );
+          appendSystemLog(`[写入失败] ${describeError(err)}`, 'err');
+        } finally {
+          writer.releaseLock();
         }
       }
 
@@ -594,10 +955,12 @@ export default function App() {
       ]);
 
       // Simulated device echo reply when connected to a virtual port
-      if (isConnected && config.transport !== 'web-serial' && !isNativeDesktopNet) {
+      // Simulated device echo reply, but only on a simulator: never answer on behalf of hardware.
+      const isSimulated = config.transport.startsWith('sim-');
+      if (isConnected && isSimulated) {
         const reply = buildSimulatedEchoReply(bytes, txText);
         if (reply) {
-          setTimeout(() => handleIncomingPacket(reply), 45);
+          setTimeout(() => ingressRx(reply), 45);
         }
       }
     },
@@ -609,7 +972,7 @@ export default function App() {
       settings.encoding,
       settings.maxLogLines,
       appendSystemLog,
-      handleIncomingPacket,
+      ingressRx,
     ]
   );
 
@@ -706,6 +1069,9 @@ export default function App() {
   const activePluginCount =
     (rxScriptEnabled ? 1 : 0) + (txScriptEnabled ? 1 : 0);
 
+  const portLabel =
+    config.transport === 'serial' ? config.portName || '串口' : config.portName;
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0E14] text-[#E6EDF5] overflow-hidden">
       <TopToolbar
@@ -713,7 +1079,7 @@ export default function App() {
         onSelectView={setActiveView}
         onOpenSettings={() => setSettingsOpen(true)}
         isConnected={isConnected}
-        portLabel={config.portName}
+        portLabel={portLabel}
         baudRate={config.baudRate}
         alwaysOnTop={settings.alwaysOnTopHint}
         onToggleAlwaysOnTop={() =>
@@ -775,7 +1141,14 @@ export default function App() {
               autoTogglePort={autoTogglePort}
               onToggleAutoTogglePort={setAutoTogglePort}
               autoReconnect={autoReconnect}
-              onToggleAutoReconnect={setAutoReconnect}
+              onToggleAutoReconnect={(v) => {
+                setAutoReconnect(v);
+                if (!v) stopReconnect();
+              }}
+              serialPorts={serialPorts}
+              isRefreshingPorts={isRefreshingPorts}
+              onRefreshSerialPorts={refreshSerialPorts}
+              isReconnecting={isReconnecting}
               onSendFileBytes={handleSendFileBytes}
               onOpenExtendedCommands={() => setActiveView('commands')}
               onOpenDocsSection={(sec) => {
@@ -795,7 +1168,7 @@ export default function App() {
               rxScriptActiveName={activeRxPlugin?.name ?? null}
               txScriptActiveName={activeTxPlugin?.name ?? null}
               isConnected={isConnected}
-              portLabel={config.portName}
+              portLabel={portLabel}
               encoding={settings.encoding}
               txByteCount={txByteCount}
               rxByteCount={rxByteCount}

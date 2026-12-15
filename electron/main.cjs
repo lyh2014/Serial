@@ -8,11 +8,72 @@ let activeTcpSocket = null;
 let activeUdpSocket = null;
 let udpTarget = { host: '127.0.0.1', port: 9001 };
 
+// Ports found by the most recent `navigator.serial.requestPort()` call, and the port the
+// renderer wants that call to resolve to:
+//   undefined        -> cancel the request (enumeration only)
+//   ''               -> the first port found
+//   otherwise        -> the port with that name, e.g. "COM5"
+let serialPortsCache = [];
+let wantedSerialPortName = undefined;
+
 function sendNetEvent(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
   }
 }
+
+function toPortInfo(port) {
+  return {
+    portId: port.portId,
+    portName: port.portName,
+    displayName: port.displayName || port.portName,
+    vendorId: port.vendorId ?? null,
+    productId: port.productId ?? null,
+  };
+}
+
+/**
+ * The Web Serial chooser is not shown. Every `requestPort()` call lands here instead: the
+ * port list is cached and pushed to the renderer, and the port is chosen by the name the
+ * renderer asked for. When the renderer asked for enumeration only, the request is
+ * cancelled, which makes `requestPort()` reject and leaves the list behind.
+ */
+function registerSerialPortHandlers(ses) {
+  ses.setPermissionCheckHandler((_webContents, permission) => {
+    if (permission === 'serial') return true;
+    return false;
+  });
+
+  ses.setDevicePermissionHandler((details) => {
+    if (details.deviceType === 'serial') return true;
+    return false;
+  });
+
+  ses.on('select-serial-port', (event, portList, _webContents, callback) => {
+    event.preventDefault();
+    if (Array.isArray(portList)) {
+      serialPortsCache = portList.map(toPortInfo);
+      sendNetEvent('desktop:serial-ports', serialPortsCache);
+    }
+    const wanted = wantedSerialPortName;
+    wantedSerialPortName = undefined;
+    const chosen =
+      wanted === undefined
+        ? undefined
+        : wanted === ''
+          ? serialPortsCache[0]
+          : serialPortsCache.find((p) => p.portName === wanted);
+    callback(chosen ? chosen.portId : '');
+  });
+}
+
+ipcMain.handle('desktop:serial-set-choice', (_event, portName) => {
+  wantedSerialPortName =
+    portName === '' || (typeof portName === 'string' && portName) ? portName : undefined;
+  return { ok: true };
+});
+
+ipcMain.handle('desktop:get-serial-ports', () => serialPortsCache);
 
 function closeActiveSockets() {
   if (activeTcpSocket) {
@@ -48,33 +109,6 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: false,
     },
-  });
-
-  // Enable Web Serial API hardware COM port selection inside Electron
-  const ses = session.defaultSession;
-  ses.setPermissionCheckHandler((_webContents, permission) => {
-    if (permission === 'serial') return true;
-    return false;
-  });
-
-  ses.setDevicePermissionHandler((details) => {
-    if (details.deviceType === 'serial') return true;
-    return false;
-  });
-
-  ses.on('select-serial-port', (event, portList, webContents, callback) => {
-    event.preventDefault();
-    if (portList && portList.length > 0) {
-      // Notify renderer of discovered COM ports and pick first available port if not specified
-      sendNetEvent('desktop:serial-ports', portList.map((p) => ({
-        portId: p.portId,
-        portName: p.portName,
-        displayName: p.displayName || p.portName,
-      })));
-      callback(portList[0].portId);
-    } else {
-      callback('');
-    }
   });
 
   const devUrl = process.env.ELECTRON_START_URL;
@@ -201,6 +235,7 @@ ipcMain.handle('desktop:net-disconnect', async () => {
 });
 
 app.whenReady().then(() => {
+  registerSerialPortHandlers(session.defaultSession);
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

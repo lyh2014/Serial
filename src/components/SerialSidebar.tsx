@@ -8,6 +8,7 @@ import {
   Download,
   Trash2,
   FolderOpen,
+  RefreshCw,
 } from 'lucide-react';
 import {
   DataBitsType,
@@ -16,9 +17,11 @@ import {
   ProtocolParserId,
   ScriptPlugin,
   SerialConnectionConfig,
+  SerialPortInfo,
   StopBitsType,
   TransportType,
 } from '../types/serial';
+import { describeSerialPort, SERIAL_SUPPORTED } from '../core/webSerial';
 
 interface SerialSidebarProps {
   config: SerialConnectionConfig;
@@ -26,6 +29,12 @@ interface SerialSidebarProps {
   isConnected: boolean;
   onToggleConnect: () => void;
   modemSignals: ModemSignals;
+  /** Real serial ports found by the most recent enumeration. */
+  serialPorts: SerialPortInfo[];
+  isRefreshingPorts: boolean;
+  onRefreshSerialPorts: () => void;
+  /** A dropped serial port is being reopened automatically. */
+  isReconnecting: boolean;
 
   // Receive settings
   saveToFile: boolean;
@@ -75,15 +84,22 @@ interface SerialSidebarProps {
   onOpenDocsSection: (section: string) => void;
 }
 
-const PORT_PRESETS: { value: TransportType; portName: string; label: string }[] = [
-  { value: 'sim-nrf', portName: 'COM17', label: 'COM17 · nRF54L 传感器日志' },
-  { value: 'sim-pid', portName: 'COM4', label: 'COM4 · PID 闭环 (FireWater)' },
-  { value: 'sim-justfloat', portName: 'COM9', label: 'COM9 · 三相电流 (JustFloat)' },
-  { value: 'sim-modbus', portName: 'TCP:8080', label: 'TCP:8080 · Modbus RTU 仪表' },
-  { value: 'tcp-client', portName: 'TCP Client', label: 'TCP Client · 127.0.0.1:9000' },
-  { value: 'udp', portName: 'UDP Socket', label: 'UDP · 127.0.0.1:9001' },
-  { value: 'web-serial', portName: 'Web Serial', label: 'Web Serial · 实体硬件串口' },
+// Simulators are named SIM-*: a fake "COM17" in this list was easily mistaken for hardware.
+const SIMULATORS: { value: TransportType; portName: string; label: string }[] = [
+  { value: 'sim-nrf', portName: 'SIM-nRF54L', label: 'nRF54L 传感器日志' },
+  { value: 'sim-pid', portName: 'SIM-PID', label: 'PID 闭环 (FireWater)' },
+  { value: 'sim-justfloat', portName: 'SIM-JustFloat', label: '三相电流 (JustFloat)' },
+  { value: 'sim-modbus', portName: 'SIM-Modbus', label: 'Modbus RTU 仪表' },
 ];
+
+const NETWORK_PORTS: { value: TransportType; portName: string; label: string }[] = [
+  { value: 'tcp-client', portName: 'TCP Client', label: 'TCP 客户端' },
+  { value: 'udp', portName: 'UDP Socket', label: 'UDP' },
+];
+
+/** Prefix of the option values that stand for a real serial port. */
+const SERIAL_OPTION_PREFIX = 'serial:';
+const NO_SERIAL_OPTION = `${SERIAL_OPTION_PREFIX}?`;
 
 const BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 2000000];
 
@@ -103,6 +119,10 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
   isConnected,
   onToggleConnect,
   modemSignals,
+  serialPorts,
+  isRefreshingPorts,
+  onRefreshSerialPorts,
+  isReconnecting,
   saveToFile,
   onToggleSaveToFile,
   hexDisplay,
@@ -148,13 +168,39 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const isSerial = config.transport === 'serial';
+  const portSelectValue = isSerial
+    ? config.portName && serialPorts.some((p) => p.portName === config.portName)
+      ? `${SERIAL_OPTION_PREFIX}${config.portName}`
+      : NO_SERIAL_OPTION
+    : config.transport;
+
   const handlePortSelect = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const selected = PORT_PRESETS.find((p) => p.value === e.target.value);
-    if (selected) {
-      onChangeConfig({
-        transport: selected.value,
-        portName: selected.portName,
-      });
+    const value = e.target.value;
+    if (value.startsWith(SERIAL_OPTION_PREFIX)) {
+      const portName = value.slice(SERIAL_OPTION_PREFIX.length);
+      const patch: Partial<SerialConnectionConfig> = {
+        transport: 'serial',
+        portName: portName === '?' ? '' : portName,
+      };
+      // Web Serial rejects the other values; fall back to the nearest supported one.
+      if (!(SERIAL_SUPPORTED.dataBits as readonly number[]).includes(config.dataBits)) patch.dataBits = 8;
+      if (!(SERIAL_SUPPORTED.stopBits as readonly number[]).includes(config.stopBits)) patch.stopBits = 1;
+      if (!(SERIAL_SUPPORTED.parity as readonly string[]).includes(config.parity)) patch.parity = 'none';
+      onChangeConfig(patch);
+      return;
+    }
+    const preset = [...SIMULATORS, ...NETWORK_PORTS].find((p) => p.value === value);
+    if (preset) {
+      onChangeConfig({ transport: preset.value, portName: preset.portName });
+    }
+  };
+
+  // The port list is only discovered by a request that needs a click, so asking for the
+  // list is done here, where the user is already clicking.
+  const handlePortListMouseDown = () => {
+    if (window.desktopBridge && serialPorts.length === 0 && !isRefreshingPorts) {
+      onRefreshSerialPorts();
     }
   };
 
@@ -173,23 +219,57 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
     >
       {/* Port Config Section */}
       <div className="p-3 space-y-2 border-b border-[#232B3B]">
-        <div className="grid grid-cols-[76px_1fr] items-center gap-2">
+        <div className="grid grid-cols-[76px_1fr_26px] items-center gap-2">
           <label htmlFor="serial-port-select" className="text-[#8B95A7] whitespace-nowrap">
             端口名：
           </label>
           <select
             id="serial-port-select"
-            value={config.transport}
+            value={portSelectValue}
             onChange={handlePortSelect}
+            onMouseDown={handlePortListMouseDown}
             disabled={isConnected}
             className="h-7 px-2 rounded bg-[#161C28] border border-[#283244] text-[#E6EDF5] font-mono text-[11px] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60 min-w-0"
           >
-            {PORT_PRESETS.map((p) => (
-              <option key={p.value} value={p.value}>
-                {p.label}
+            {serialPorts.length === 0 && (
+              <option value={NO_SERIAL_OPTION}>
+                {window.desktopBridge ? '未发现串口（点击右侧刷新）' : '串口（打开时选择设备）'}
               </option>
-            ))}
+            )}
+            {serialPorts.length > 0 && (
+              <optgroup label="串口（真实设备）">
+                {serialPorts.map((p, idx) => (
+                  <option key={`${idx}:${p.portId}`} value={`${SERIAL_OPTION_PREFIX}${p.portName}`}>
+                    {describeSerialPort(p)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <optgroup label="仿真器（模拟数据）">
+              {SIMULATORS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {`${p.portName} · ${p.label}`}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="网络">
+              {NETWORK_PORTS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </optgroup>
           </select>
+          <button
+            type="button"
+            onClick={onRefreshSerialPorts}
+            disabled={!window.desktopBridge || isConnected || isRefreshingPorts}
+            title="重新检测已连接的串口"
+            aria-label="刷新串口列表"
+            className="h-7 w-7 flex items-center justify-center rounded border border-[#283244] bg-[#161C28] text-[#8B95A7] hover:text-[#38BDF8] hover:border-[#38BDF8] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingPorts ? 'animate-spin' : ''}`} />
+          </button>
         </div>
 
         {(config.transport === 'tcp-client' || config.transport === 'udp') && (
@@ -265,7 +345,7 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
             onChange={(e) => onChangeConfig({ dataBits: Number(e.target.value) as DataBitsType })}
             className="h-7 px-2 rounded bg-[#161C28] border border-[#283244] text-[#E6EDF5] font-mono text-[11px] focus:outline-none focus:border-[#38BDF8] min-w-0"
           >
-            {[8, 7, 6, 5].map((v) => (
+            {(isSerial ? SERIAL_SUPPORTED.dataBits : [8, 7, 6, 5]).map((v) => (
               <option key={v} value={v}>
                 {v}
               </option>
@@ -283,11 +363,19 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
             onChange={(e) => onChangeConfig({ parity: e.target.value as ParityType })}
             className="h-7 px-2 rounded bg-[#161C28] border border-[#283244] text-[#E6EDF5] font-mono text-[11px] focus:outline-none focus:border-[#38BDF8] min-w-0"
           >
-            <option value="none">None</option>
-            <option value="odd">Odd</option>
-            <option value="even">Even</option>
-            <option value="mark">Mark</option>
-            <option value="space">Space</option>
+            {[
+              { value: 'none', label: 'None' },
+              { value: 'odd', label: 'Odd' },
+              { value: 'even', label: 'Even' },
+              { value: 'mark', label: 'Mark' },
+              { value: 'space', label: 'Space' },
+            ]
+              .filter((o) => !isSerial || (SERIAL_SUPPORTED.parity as readonly string[]).includes(o.value))
+              .map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
           </select>
         </div>
 
@@ -301,9 +389,11 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
             onChange={(e) => onChangeConfig({ stopBits: Number(e.target.value) as StopBitsType })}
             className="h-7 px-2 rounded bg-[#161C28] border border-[#283244] text-[#E6EDF5] font-mono text-[11px] focus:outline-none focus:border-[#38BDF8] min-w-0"
           >
-            <option value={1}>1</option>
-            <option value={1.5}>1.5</option>
-            <option value={2}>2</option>
+            {(isSerial ? SERIAL_SUPPORTED.stopBits : [1, 1.5, 2]).map((v) => (
+              <option key={v} value={v}>
+                {v}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -395,7 +485,7 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
               : 'bg-[#0EA5E9] hover:bg-[#0284C7] text-slate-950 border border-[#38BDF8]'
           }`}
         >
-          {isConnected ? '关闭端口' : '打开'}
+          {isReconnecting ? '重连中…（点击取消）' : isConnected ? '关闭端口' : '打开'}
         </button>
       </div>
 

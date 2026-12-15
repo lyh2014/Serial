@@ -1,4 +1,15 @@
-export type TransportType = 'sim-nrf' | 'sim-pid' | 'sim-justfloat' | 'sim-modbus' | 'web-serial' | 'tcp-client' | 'tcp-server' | 'udp';
+/** `serial` is a real COM port; the `sim-*` transports are built-in simulators. */
+export type TransportType = 'serial' | 'sim-nrf' | 'sim-pid' | 'sim-justfloat' | 'sim-modbus' | 'tcp-client' | 'tcp-server' | 'udp';
+
+/** A serial port reported by the operating system. */
+export interface SerialPortInfo {
+  portId: string;
+  portName: string;
+  displayName: string;
+  /** USB vendor id, if the port is a USB device. Hex string (e.g. "1a86") when it comes from Electron. */
+  vendorId?: string | number | null;
+  productId?: string | number | null;
+}
 
 export type TextEncoding = 'UTF-8' | 'ASCII' | 'GB2312' | 'UNICODE' | 'BIG5' | 'SHIFT_JIS';
 

@@ -1,48 +1,5 @@
-import { ExtendedCommand, LogEntry, TransportType } from '../types/serial';
-import { bytesToHexString, computeAdd8, computeCrc16Modbus, encodeText, formatHexDump } from './protocols';
-
-export const NRF_BOOT_SEED_LINES: string[] = [
-  '[00:00:00.152,149] <inf> current_sense: ADC ready: 3 coil-current + 3 rail inputs, oversample=4',
-  '[00:00:00.152,220] <inf> sensor_app: BLE send thread started',
-  '[00:00:00.153,760] <inf> current_sense: axis X zero = 1640 LSB (avg of 64 raw samples)',
-  '[00:00:00.155,354] <inf> current_sense: axis Y zero = 1640 LSB (avg of 64 raw samples)',
-  '[00:00:00.156,946] <inf> current_sense: axis Z zero = 1640 LSB (avg of 64 raw samples)',
-  '[00:00:00.177,281] <inf> mmc5983: Sensor 0 initialized',
-  '[00:00:00.177,380] <inf> mmc5983: probe[0] 4000000Hz: PROD_ID=0x30 (expect 0x30)',
-  '[00:00:00.197,671] <inf> mmc5983: Sensor 1 initialized',
-  '[00:00:00.197,773] <inf> mmc5983: probe[1] 4000000Hz: PROD_ID=0x30 (expect 0x30)',
-  '[00:00:00.218,061] <inf> mmc5983: Sensor 2 initialized',
-  '[00:00:00.218,160] <inf> mmc5983: probe[2] 4000000Hz: PROD_ID=0x30 (expect 0x30)',
-  '[00:00:00.218,172] <inf> mmc5983: MMC5983 driver ready (sensors=3, max_samples=200)',
-  '[00:00:00.218,253] <inf> antenna: RF0 ready: CS cs_expander.1  IRQ gpio@10a000.2',
-  '[00:00:00.218,317] <inf> antenna: RF1 ready: CS cs_expander.0  IRQ gpio@10a000.3',
-  '[00:00:00.218,545] <inf> antenna: RF0 cmd 0x02 param 0x73 acked',
-  '[00:00:00.218,757] <inf> antenna: RF1 cmd 0x02 param 0x73 acked',
-  '[00:00:00.218,765] <inf> antenna: CC1310 RF master ready (SPIM21, mode 1, 4000000 Hz, 64 bytes/frame)',
-  '[00:00:00.218,776] <inf> acq_session: acq session ready (delay=2ms, activations=4)',
-  '[00:00:00.218,873] <inf> led_status: LED status started (blue=cs_expander.4 run=cs_expander.3)',
-  '[00:00:00.218,941] <inf> bt_sdc_hci_driver: SoftDevice Controller build revision: fc de 41 eb a2 d1 42 24 00 b5 f8 57 9f ac 9d 9e aa c9 b4 34',
-  '[00:00:00.220,605] <inf> bt_hci_core: HW Platform: Nordic Semiconductor (0x0002)',
-  '[00:00:00.220,623] <inf> bt_hci_core: HW Variant: nRF54Lx (0x0005)',
-  '[00:00:00.220,640] <inf> bt_hci_core: Firmware: Standard Bluetooth controller (0x00) Version 252.16862 Build 1121034987',
-  '[00:00:00.221,254] <inf> bt_hci_core: HCI transport: SDC',
-  '[00:00:00.221,307] <inf> bt_hci_core: Identity: CA:8C:FF:9B:9D:BF (random)',
-];
-
-export function createSeedLogEntries(): LogEntry[] {
-  return NRF_BOOT_SEED_LINES.map((line, index) => {
-    const rawBytes = encodeText(line + '\n');
-    return {
-      id: `seed-${index}`,
-      timestamp: `00:00:00.${String(152 + index * 3).padStart(3, '0')}`,
-      direction: 'rx',
-      rawBytes,
-      text: line,
-      hexDump: formatHexDump(rawBytes),
-      protocolTag: line.includes('current_sense') ? 'Zephyr-Log' : undefined,
-    };
-  });
-}
+import { ExtendedCommand, TransportType } from '../types/serial';
+import { bytesToHexString, computeAdd8, computeCrc16Modbus, encodeText } from './protocols';
 
 export function createNextSimulatedPacket(
   transport: TransportType,

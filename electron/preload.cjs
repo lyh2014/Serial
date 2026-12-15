@@ -7,6 +7,13 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   netConnect: (opts) => ipcRenderer.invoke('desktop:net-connect', opts),
   netSend: (bytes) => ipcRenderer.invoke('desktop:net-send', bytes),
   netDisconnect: () => ipcRenderer.invoke('desktop:net-disconnect'),
+  serialSetChoice: (portName) => ipcRenderer.invoke('desktop:serial-set-choice', portName),
+  getSerialPorts: () => ipcRenderer.invoke('desktop:get-serial-ports'),
+  onSerialPorts: (callback) => {
+    const handler = (_event, ports) => callback(ports);
+    ipcRenderer.on('desktop:serial-ports', handler);
+    return () => ipcRenderer.removeListener('desktop:serial-ports', handler);
+  },
   onNetData: (callback) => {
     const handler = (_event, data) => callback(new Uint8Array(data));
     ipcRenderer.on('desktop:net-data', handler);
