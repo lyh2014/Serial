@@ -25,6 +25,7 @@ jobs:
       - name: Run unit tests & typecheck
         run: |
           npx tsx --test src/core/protocols.test.ts src/core/pluginEngine.test.ts src/core/framer.test.ts src/core/ansi.test.ts
+          node --test test/main-serial-ports.test.cjs
           npm run lint
 
       - name: Build Windows Installer & Portable EXE
