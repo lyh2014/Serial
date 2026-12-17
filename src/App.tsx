@@ -38,6 +38,12 @@ import {
 
 const WAVEFORM_COLORS = ['#F59E0B', '#38BDF8', '#10B981', '#A78BFA', '#FB7185', '#FACC15'];
 const EMPTY_BYTES = new Uint8Array(0);
+// How long a port that was reopened automatically may stay silent before it is closed and
+// opened again, as a user would do by hand. Devices that sent nothing before they dropped
+// are left alone.
+const SILENT_REOPEN_MS = 5000;
+const MAX_RECONNECT_ATTEMPTS = 40;
+const MAX_RECONNECT_OPEN_FAILURES = 5;
 
 function formatNowTimestamp(): string {
   const d = new Date();
@@ -208,9 +214,21 @@ export default function App() {
     port: SerialPortLike | null;
     attempts: number;
     failedOpens: number;
+    lastError: string;
+    /** The device was sending before it dropped, so a silent reopen is not trusted. */
+    expectData: boolean;
     namesAtDrop: string[];
   } | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  // An attempt that is still running; the list update and the timer can both ask for one.
+  const reconnectBusyRef = useRef(false);
+  // Bytes received by the serial connection that is open now.
+  const serialRxBytesRef = useRef(0);
+  // Set after an automatic reconnect, to check that data actually arrives.
+  const silentWatchRef = useRef<number | null>(null);
+  // Bumped whenever the user closes the port or cancels a reconnect, so an open that was
+  // requested before that does not stay open behind them.
+  const openIntentRef = useRef(0);
   const simTickRef = useRef(0);
 
   // Receive pipeline. Reads are grouped by idle gap, then cut into lines / frames.
@@ -512,6 +530,13 @@ export default function App() {
     setIsReconnecting(false);
   }, []);
 
+  const clearSilentWatch = useCallback(() => {
+    if (silentWatchRef.current !== null) {
+      window.clearTimeout(silentWatchRef.current);
+      silentWatchRef.current = null;
+    }
+  }, []);
+
   /**
    * Closes the open port. The bookkeeping happens at once; releasing the port itself is
    * returned as a promise because a device that was just unplugged may never answer, and
@@ -529,10 +554,14 @@ export default function App() {
       lastSerialPortRef.current = port;
     }
     const closing: Promise<void> = (async () => {
+      // The reader's lock has to go before the port can be closed. Releasing it ends a
+      // pending read at once. Cancelling the reader instead would wait for the device to
+      // finish the read, and a device that was just unplugged never does; the port would
+      // then never be closed and could not be opened again.
       try {
-        await reader?.cancel();
+        reader?.releaseLock();
       } catch {
-        // ignore cancel errors
+        // the lock is already gone
       }
       try {
         await port?.close();
@@ -547,7 +576,9 @@ export default function App() {
 
   const disconnectPort = useCallback(async () => {
     const isSerial = config.transport === 'serial';
+    openIntentRef.current += 1;
     stopReconnect();
+    clearSilentWatch();
     if (isSerial) {
       await settleWithin(closeSerialPort(), 1500);
     }
@@ -575,9 +606,14 @@ export default function App() {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (value) ingressRx(value);
+            if (value) {
+              serialRxBytesRef.current += value.length;
+              ingressRx(value);
+            }
           }
         } catch (err) {
+          // A close releases the lock, which ends a pending read with an error. That is
+          // not a fault: the id check below tells it from an unexpected end.
           failure = err;
         } finally {
           try {
@@ -596,22 +632,23 @@ export default function App() {
     [ingressRx]
   );
 
-  const openSerialPort = useCallback(
+  /** An open port becomes the current connection: it is shown as connected and read. */
+  const activateSerialPort = useCallback(
     async (port: SerialPortLike, portName: string, quiet: boolean) => {
-      await port.open({
-        baudRate: config.baudRate,
-        dataBits: config.dataBits,
-        stopBits: config.stopBits,
-        parity: config.parity,
-      });
       const identity = { portName, info: usbInfoOf(port), seenLive: false };
       webSerialPortRef.current = port;
       serialIdentityRef.current = identity;
       serialConnIdRef.current += 1;
+      serialRxBytesRef.current = 0;
+      clearSilentWatch();
       try {
         await port.setSignals({ dataTerminalReady: config.dtr, requestToSend: config.rts });
       } catch {
         // Some adapters reject modem signals; data transfer still works.
+      }
+      if (webSerialPortRef.current !== port) {
+        // Closed by the user while the signals were being set.
+        return false;
       }
       clearRxPipeline();
       setIsConnected(true);
@@ -628,8 +665,121 @@ export default function App() {
           identity.seenLive = true;
         }
       });
+      return true;
     },
-    [appendSystemLog, config, clearRxPipeline, startSerialReadLoop]
+    [appendSystemLog, clearRxPipeline, clearSilentWatch, config, startSerialReadLoop]
+  );
+
+  const openSerialPort = useCallback(
+    async (port: SerialPortLike, portName: string, quiet: boolean) => {
+      await port.open({
+        baudRate: config.baudRate,
+        dataBits: config.dataBits,
+        stopBits: config.stopBits,
+        parity: config.parity,
+      });
+      await activateSerialPort(port, portName, quiet);
+    },
+    [activateSerialPort, config]
+  );
+
+  /**
+   * Opens a port without the chooser, which only a click can bring up. The port object used
+   * before is tried first; if it is refused, the ports already granted are searched for one
+   * with the same USB ids. Returns the port that is now open, or why none could be.
+   */
+  const openWithoutChooser = useCallback(
+    async (info: { usbVendorId?: number; usbProductId?: number }, preferred: SerialPortLike | null) => {
+      const api = getSerialApi();
+      const candidates: SerialPortLike[] = preferred ? [preferred] : [];
+      if (api && info.usbVendorId !== undefined) {
+        for (const granted of await api.getPorts()) {
+          if (sameUsbDevice(usbInfoOf(granted), info) && !candidates.includes(granted)) {
+            candidates.push(granted);
+          }
+        }
+      }
+      let error: string | null = '没有可用的串口对象';
+      for (const candidate of candidates) {
+        try {
+          await candidate.open({
+            baudRate: config.baudRate,
+            dataBits: config.dataBits,
+            stopBits: config.stopBits,
+            parity: config.parity,
+          });
+          return { port: candidate as SerialPortLike | null, error: null as string | null };
+        } catch (err) {
+          error = describeError(err);
+        }
+      }
+      return { port: null as SerialPortLike | null, error };
+    },
+    [config]
+  );
+
+  /** Closes a port that finished opening after the user had cancelled or closed. */
+  const abandonSerialOpen = useCallback(async (port: SerialPortLike) => {
+    try {
+      await port.close();
+    } catch {
+      // ignore close errors
+    }
+  }, []);
+
+  /**
+   * After an automatic reconnect the port is not trusted until data arrives: a device that
+   * has just been plugged back in can be opened yet stay silent. If the device was sending
+   * before it dropped and nothing arrives in time, the port is closed and opened once more,
+   * which is what closing and opening it by hand does.
+   */
+  const handleSilentReopen = useCallback(
+    async (canReopen: boolean) => {
+      silentWatchRef.current = null;
+      const port = webSerialPortRef.current;
+      const portName = serialIdentityRef.current?.portName;
+      if (!port || !portName || serialRxBytesRef.current > 0 || !isConnectedRef.current) return;
+      if (!canReopen) {
+        appendSystemLog(`[自动重连] ${portName} 已打开，但没有收到数据。设备若正在发送，请点击“关闭”再“打开”，或检查波特率与接线`, 'err');
+        return;
+      }
+      const info = usbInfoOf(port);
+      appendSystemLog(`[自动重连] ${portName} 已打开，但 ${SILENT_REOPEN_MS / 1000} 秒内没有收到数据，正在关闭后重新打开…`, 'err');
+      await settleWithin(closeSerialPort(), 1500);
+      clearRxPipeline();
+      // The user may have opened another port meanwhile.
+      if (webSerialPortRef.current) return;
+      const intent = openIntentRef.current;
+      const opened = await openWithoutChooser(info, port);
+      if (!opened.port) {
+        setIsConnected(false);
+        setModemSignals({ ri: false, dsr: false, cts: false });
+        appendSystemLog(`[自动重连] 重新打开 ${portName} 失败（${opened.error}），请手动点击“打开”`, 'err');
+        return;
+      }
+      if (openIntentRef.current !== intent || webSerialPortRef.current) {
+        await abandonSerialOpen(opened.port);
+        return;
+      }
+      await activateSerialPort(opened.port, portName, true);
+      appendSystemLog(`[系统] 已重新打开串口 ${portName}`);
+      // A port that stays silent a second time is left open; the log then says so.
+      silentWatchRef.current = window.setTimeout(() => {
+        void handleSilentReopen(false);
+      }, SILENT_REOPEN_MS);
+    },
+    [abandonSerialOpen, activateSerialPort, appendSystemLog, clearRxPipeline, closeSerialPort, openWithoutChooser]
+  );
+
+  const armSilentWatch = useCallback(
+    (expectData: boolean, canReopen: boolean) => {
+      clearSilentWatch();
+      if (!expectData) return;
+      silentWatchRef.current = window.setTimeout(() => {
+        void handleSilentReopen(canReopen);
+      }, SILENT_REOPEN_MS);
+    },
+    [clearSilentWatch, handleSilentReopen]
   );
 
   /**
@@ -641,18 +791,20 @@ export default function App() {
     const rec = reconnectRef.current;
     const api = getSerialApi();
     const bridge = window.desktopBridge;
-    if (!rec || !api || !bridge) return;
-    if (rec.attempts >= 40) {
+    // The list update and the timer can both ask for an attempt; one runs at a time.
+    if (!rec || !api || !bridge || reconnectBusyRef.current) return;
+    if (rec.attempts >= MAX_RECONNECT_ATTEMPTS) {
       stopReconnect();
       appendSystemLog('[自动重连] 等待设备重新接入超时，请手动点击“打开”', 'err');
       return;
     }
-    if (rec.failedOpens >= 5) {
+    if (rec.failedOpens >= MAX_RECONNECT_OPEN_FAILURES) {
       stopReconnect();
-      appendSystemLog(`[自动重连] 无法自动打开 ${rec.portName}，请手动点击“打开”`, 'err');
+      appendSystemLog(`[自动重连] 无法自动打开 ${rec.portName}${rec.lastError ? `（${rec.lastError}）` : ''}，请手动点击“打开”`, 'err');
       return;
     }
     rec.attempts += 1;
+    reconnectBusyRef.current = true;
     try {
       const live = await bridge.getSerialPorts();
       const byName = live.find((p) => p.portName === rec.portName);
@@ -665,46 +817,46 @@ export default function App() {
 
       // The previous close may still be waiting on a device that never answers.
       await settleWithin(serialClosingRef.current ?? Promise.resolve(), 1500);
-      const candidates: SerialPortLike[] = rec.port ? [rec.port] : [];
-      if (rec.info.usbVendorId !== undefined) {
-        for (const granted of await api.getPorts()) {
-          if (sameUsbDevice(usbInfoOf(granted), rec.info) && !candidates.includes(granted)) {
-            candidates.push(granted);
-          }
-        }
-      }
-      for (const candidate of candidates) {
-        try {
-          await openSerialPort(candidate, back.portName, true);
-        } catch {
-          continue; // this object is not the device that came back
-        }
-        if (reconnectRef.current !== rec) {
-          // Reconnect was cancelled while opening: do not leave the port open.
-          void settleWithin(closeSerialPort(), 1500);
-          return;
-        }
-        stopReconnect();
-        if (back.portName !== rec.portName) {
-          setConfig((prev) => (prev.transport === 'serial' ? { ...prev, portName: back.portName } : prev));
-        }
-        appendSystemLog(
-          back.portName === rec.portName
-            ? `[系统] 已自动重新连接 ${back.portName}`
-            : `[系统] 已自动重新连接 ${back.portName}（设备重新接入后端口号由 ${rec.portName} 变为 ${back.portName}）`
-        );
+      if (reconnectRef.current !== rec) return;
+      const opened = await openWithoutChooser(rec.info, rec.port);
+      if (!opened.port) {
+        rec.failedOpens += 1;
+        rec.lastError = opened.error ?? '';
         return;
       }
+      if (reconnectRef.current !== rec) {
+        // Reconnect was cancelled while opening: do not leave the port open.
+        await abandonSerialOpen(opened.port);
+        return;
+      }
+      stopReconnect();
+      // Closed again by the user while it was being set up: nothing to report.
+      if (!(await activateSerialPort(opened.port, back.portName, true))) return;
+      if (back.portName !== rec.portName) {
+        setConfig((prev) => (prev.transport === 'serial' ? { ...prev, portName: back.portName } : prev));
+      }
+      appendSystemLog(
+        back.portName === rec.portName
+          ? `[系统] 已自动重新连接 ${back.portName}`
+          : `[系统] 已自动重新连接 ${back.portName}（设备重新接入后端口号由 ${rec.portName} 变为 ${back.portName}）`
+      );
+      // The device was sending before it dropped, so it has to send again.
+      armSilentWatch(rec.expectData, true);
+    } catch (err) {
       rec.failedOpens += 1;
-    } catch {
-      // try again when the list changes or on the next tick
+      rec.lastError = describeError(err);
+    } finally {
+      reconnectBusyRef.current = false;
     }
-  }, [appendSystemLog, closeSerialPort, openSerialPort, stopReconnect]);
+  }, [abandonSerialOpen, activateSerialPort, appendSystemLog, armSilentWatch, openWithoutChooser, stopReconnect]);
 
   /** Called when the read ends or the port is found missing from the list of attached ports. */
   const handleSerialLost = useCallback(
     async (portName: string, reason: string | null) => {
       stopReconnect();
+      clearSilentWatch();
+      // Data that arrived before the drop is what the reopened port is checked against.
+      const expectData = serialRxBytesRef.current > 0;
       // A device that was just unplugged may never answer the close: the window shows the
       // disconnect right away and the close is given a little time in the background.
       void settleWithin(closeSerialPort(), 1500);
@@ -729,7 +881,10 @@ export default function App() {
         port: previous ?? null,
         attempts: 0,
         failedOpens: 0,
-        namesAtDrop: lastLiveNamesRef.current ?? [],
+        lastError: '',
+        expectData,
+        // The removal can be reported before the list of attached ports has caught up.
+        namesAtDrop: (lastLiveNamesRef.current ?? []).filter((name) => name !== portName),
       };
       setIsReconnecting(true);
       appendSystemLog(`[系统] 正在等待 ${portName} 重新接入，接入后自动重连…`);
@@ -741,8 +896,27 @@ export default function App() {
         void reconnectAttemptRef.current();
       }, 500);
     },
-    [appendSystemLog, clearRxPipeline, closeSerialPort, stopReconnect]
+    [appendSystemLog, clearRxPipeline, clearSilentWatch, closeSerialPort, stopReconnect]
   );
+
+  /**
+   * Chromium reports a removed device itself, without waiting for a read to end or for the
+   * list of attached ports to be refreshed. The event is for the open port when its target
+   * is the port object in use.
+   */
+  useEffect(() => {
+    const api = getSerialApi();
+    if (typeof api?.addEventListener !== 'function') return;
+    const onDeviceChange = (event: Event) => {
+      if (event.type !== 'disconnect') return;
+      const port = event.target as unknown as SerialPortLike | null;
+      if (port && port === webSerialPortRef.current) {
+        void serialLostHandlerRef.current(serialIdentityRef.current?.portName ?? config.portName, '设备已移除');
+      }
+    };
+    api.addEventListener('disconnect', onDeviceChange);
+    return () => api.removeEventListener?.('disconnect', onDeviceChange);
+  }, [config.portName]);
 
   /**
    * The main process reports the list of attached ports whenever it changes. An open port
@@ -808,6 +982,7 @@ export default function App() {
     }
 
     if (isReconnecting) {
+      openIntentRef.current += 1;
       stopReconnect();
       appendSystemLog('[系统] 已取消自动重连');
       return;

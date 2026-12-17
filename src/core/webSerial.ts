@@ -37,6 +37,9 @@ export interface SerialApi {
   getPorts: () => Promise<SerialPortLike[]>;
   /** Must be called from a user gesture (a click). */
   requestPort: () => Promise<SerialPortLike>;
+  /** "connect" and "disconnect" fire when a device is plugged in or removed, open or not. */
+  addEventListener?: (type: 'connect' | 'disconnect', listener: (event: Event) => void) => void;
+  removeEventListener?: (type: 'connect' | 'disconnect', listener: (event: Event) => void) => void;
 }
 
 export function getSerialApi(): SerialApi | null {
