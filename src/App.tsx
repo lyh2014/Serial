@@ -691,27 +691,43 @@ export default function App() {
    */
   const openWithoutChooser = useCallback(
     async (info: { usbVendorId?: number; usbProductId?: number }, preferred: SerialPortLike | null) => {
-      const api = getSerialApi();
-      const candidates: SerialPortLike[] = preferred ? [preferred] : [];
-      if (api && info.usbVendorId !== undefined) {
-        for (const granted of await api.getPorts()) {
-          if (sameUsbDevice(usbInfoOf(granted), info) && !candidates.includes(granted)) {
-            candidates.push(granted);
-          }
-        }
-      }
+      const openOptions = {
+        baudRate: config.baudRate,
+        dataBits: config.dataBits,
+        stopBits: config.stopBits,
+        parity: config.parity,
+      };
       let error: string | null = '没有可用的串口对象';
-      for (const candidate of candidates) {
+      if (preferred) {
         try {
-          await candidate.open({
-            baudRate: config.baudRate,
-            dataBits: config.dataBits,
-            stopBits: config.stopBits,
-            parity: config.parity,
-          });
-          return { port: candidate as SerialPortLike | null, error: null as string | null };
+          await preferred.open(openOptions);
+          return { port: preferred as SerialPortLike | null, error: null as string | null };
         } catch (err) {
           error = describeError(err);
+        }
+      }
+      const api = getSerialApi();
+      if (api && info.usbVendorId !== undefined) {
+        const matching = (await api.getPorts()).filter((granted) =>
+          sameUsbDevice(usbInfoOf(granted), info)
+        );
+        // A composite device can expose several ports under one USB id (the J-Link's two
+        // CDC UART ports, for example). Picking one of them by USB id could open the
+        // sibling port instead of the one that dropped, so refuse to guess.
+        if (matching.length > 1) {
+          return {
+            port: null as SerialPortLike | null,
+            error: `${error}（检测到 ${matching.length} 个同型号串口，无法自动确定是哪一个）`,
+          };
+        }
+        const only = matching[0];
+        if (only && only !== preferred) {
+          try {
+            await only.open(openOptions);
+            return { port: only as SerialPortLike | null, error: null as string | null };
+          } catch (err) {
+            error = describeError(err);
+          }
         }
       }
       return { port: null as SerialPortLike | null, error };
@@ -809,10 +825,14 @@ export default function App() {
     try {
       const live = await bridge.getSerialPorts();
       const byName = live.find((p) => p.portName === rec.portName);
-      const byUsb = live.find((p) => sameUsbDevice(p, rec.info));
       // Windows may give the device a different port number when it is plugged back in:
       // a name that was not there when the port dropped is then the one that came back.
+      // A USB match only counts among those arrived names: a composite device (the
+      // J-Link's two CDC UART ports) shares its USB ids, and the sibling port staying
+      // attached must not be mistaken for the dropped one coming back.
       const arrived = live.filter((p) => !rec.namesAtDrop.includes(p.portName));
+      const arrivedUsb = arrived.filter((p) => sameUsbDevice(p, rec.info));
+      const byUsb = arrivedUsb.length === 1 ? arrivedUsb[0] : undefined;
       const back = byName ?? byUsb ?? (arrived.length === 1 ? arrived[0] : undefined);
       if (!back) return; // not plugged back in yet
 
@@ -997,13 +1017,29 @@ export default function App() {
       }
       const bridge = window.desktopBridge;
       let portName = config.portName;
-      let byName = true;
       if (bridge) {
-        // In the desktop app the port is chosen by name. A name the main process has not
-        // seen means "take the first port that is attached right now".
-        const known = await bridge.getSerialPorts();
-        byName = Boolean(portName) && known.some((p) => p.portName === portName);
-        await bridge.serialSetChoice(byName ? portName : '');
+        // In the desktop app the port is opened by the name that is selected. That name has
+        // to be one of the ports the main process knows: asking for none lets Chromium pick
+        // the first of its own list, which is not the port shown in the dropdown (its list
+        // can start with Bluetooth devices).
+        let known = await bridge.getSerialPorts();
+        if (known.length === 0) {
+          // The list has not arrived yet (or is empty). Ask for it now; this click is the
+          // user gesture the enumeration needs.
+          await enumerateSerialPorts();
+          known = (await bridge.getSerialPorts()) ?? [];
+        }
+        if (!portName || !known.some((p) => p.portName === portName)) {
+          portName = known[0]?.portName ?? '';
+        }
+        if (!portName) {
+          appendSystemLog('[打开失败] 未发现可用串口，请连接设备后点击端口右侧的刷新按钮', 'err');
+          return;
+        }
+        if (portName !== config.portName) {
+          setConfig((prev) => (prev.transport === 'serial' ? { ...prev, portName } : prev));
+        }
+        await bridge.serialSetChoice(portName);
       } else {
         // In a plain browser the browser's own chooser is shown.
         portName = portName || '串口';
@@ -1011,12 +1047,6 @@ export default function App() {
 
       try {
         const port = await api.requestPort();
-        if (!byName) {
-          portName = (await bridge?.getSerialPorts())?.[0]?.portName || portName || '串口';
-          if (portName !== config.portName) {
-            setConfig((prev) => (prev.transport === 'serial' ? { ...prev, portName } : prev));
-          }
-        }
         await openSerialPort(port, portName, false);
       } catch (err) {
         const notFound = bridge && err instanceof Error && err.name === 'NotFoundError';
@@ -1059,6 +1089,7 @@ export default function App() {
     disconnectPort,
     stopReconnect,
     openSerialPort,
+    enumerateSerialPorts,
     appendSystemLog,
   ]);
 
@@ -1085,6 +1116,17 @@ export default function App() {
     return window.desktopBridge?.onSerialPorts((ports) => {
       setSerialPorts(ports);
       handleLivePortNames(ports.map((p) => p.portName));
+      // The dropdown and the stored selection must agree. When the chosen port is not
+      // attached (none chosen yet, or it was unplugged), follow the first real port so the
+      // port shown as selected is the one that will be opened.
+      if (!isConnectedRef.current && !reconnectRef.current) {
+        setConfig((prev) => {
+          if (prev.transport !== 'serial') return prev;
+          if (ports.some((p) => p.portName === prev.portName)) return prev;
+          const next = ports[0]?.portName ?? '';
+          return next === prev.portName ? prev : { ...prev, portName: next };
+        });
+      }
     });
   }, [handleLivePortNames]);
 

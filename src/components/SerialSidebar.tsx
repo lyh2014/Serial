@@ -169,8 +169,12 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const isSerial = config.transport === 'serial';
+  const selectedPortKnown =
+    isSerial && config.portName !== '' && serialPorts.some((p) => p.portName === config.portName);
+  // Never let the browser show the first option as selected when the stored port is not in
+  // the list: the placeholder option below keeps what is shown equal to what will open.
   const portSelectValue = isSerial
-    ? config.portName && serialPorts.some((p) => p.portName === config.portName)
+    ? selectedPortKnown
       ? `${SERIAL_OPTION_PREFIX}${config.portName}`
       : NO_SERIAL_OPTION
     : config.transport;
@@ -231,9 +235,13 @@ export const SerialSidebar: React.FC<SerialSidebarProps> = ({
             disabled={isConnected}
             className="h-7 px-2 rounded bg-[#161C28] border border-[#283244] text-[#E6EDF5] font-mono text-[11px] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60 min-w-0"
           >
-            {serialPorts.length === 0 && (
+            {isSerial && !selectedPortKnown && (
               <option value={NO_SERIAL_OPTION}>
-                {window.desktopBridge ? '未发现串口（点击右侧刷新）' : '串口（打开时选择设备）'}
+                {serialPorts.length > 0
+                  ? '请选择串口'
+                  : window.desktopBridge
+                    ? '未发现串口（点击右侧刷新）'
+                    : '串口（打开时选择设备）'}
               </option>
             )}
             {serialPorts.length > 0 && (
