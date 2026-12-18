@@ -66,7 +66,7 @@ export const DocsView: React.FC<DocsViewProps> = ({ initialSection = 'basics', o
               <strong className="text-[#E6EDF5]">自动断帧：</strong>收到数据包后超过设定毫秒无新字节即自动换行断帧，方便观察分帧。
             </li>
             <li>
-              <strong className="text-[#E6EDF5]">扩展命令：</strong>可创建和保存多达 600 条扩展命令，并支持一键顺序执行整个命令队列。
+              <strong className="text-[#E6EDF5]">扩展命令：</strong>可创建和保存多达 600 条扩展命令，并支持一键顺序执行整个命令队列。主界面底部的“快捷指令”栏按分组显示全部命令：点击指令即可发送，指令右侧的 × 删除单条指令，分组上的 + / 垃圾桶按钮可向该分组添加指令或删除整个分组，“添加”按钮可新建单条指令并选择已有或新分组。
             </li>
             <li>
               <strong className="text-[#E6EDF5]">窗口置顶：</strong>快捷键 <code className="font-mono text-[#38BDF8]">Ctrl + Shift + T</code> 开启/关闭置顶状态提示。

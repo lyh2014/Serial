@@ -14,6 +14,7 @@ import {
 import { ExtendedCommand, LogEntry, SearchMatch } from '../types/serial';
 import { bytesToHexString, findLogMatches } from '../core/protocols';
 import { layoutLine, LineMatch, TextStyle } from '../core/ansi';
+import { QuickCommandsBar } from './QuickCommandsBar';
 
 /** Keys that scroll the log when it has the focus. */
 const SCROLL_KEYS = ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '];
@@ -146,6 +147,10 @@ interface TerminalPaneProps {
   onClearLogs: () => void;
   onSaveLogs: () => void;
   extendedCommands: ExtendedCommand[];
+  onAddExtendedCommand: (cmd: Omit<ExtendedCommand, 'id'>) => void;
+  onDeleteExtendedCommand: (id: string) => void;
+  onDeleteExtendedCommandGroup: (group: string) => void;
+  onManageExtendedCommands: () => void;
 }
 
 export const TerminalPane: React.FC<TerminalPaneProps> = ({
@@ -171,6 +176,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   onClearLogs,
   onSaveLogs,
   extendedCommands,
+  onAddExtendedCommand,
+  onDeleteExtendedCommand,
+  onDeleteExtendedCommandGroup,
+  onManageExtendedCommands,
 }) => {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -674,21 +683,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       {/* TX Command Input & Quick Extended Presets */}
       <div className="p-2.5 bg-[#0F141D] border-t border-[#232B3B] space-y-2 shrink-0">
-        {extendedCommands.length > 0 && (
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            <span className="text-[11px] text-[#64748B] shrink-0">快捷指令:</span>
-            {extendedCommands.slice(0, 6).map((cmd) => (
-              <button
-                key={cmd.id}
-                type="button"
-                onClick={() => onSendPayload(cmd.payload, cmd.isHex)}
-                className="px-2 py-0.5 rounded bg-[#161C28] border border-[#283244] hover:border-[#38BDF8] text-[11px] text-[#CBD5E1] hover:text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                {cmd.name}
-              </button>
-            ))}
-          </div>
-        )}
+        <QuickCommandsBar
+          commands={extendedCommands}
+          onSend={onSendPayload}
+          onAdd={onAddExtendedCommand}
+          onDelete={onDeleteExtendedCommand}
+          onDeleteGroup={onDeleteExtendedCommandGroup}
+          onManage={onManageExtendedCommands}
+        />
 
         <div className="flex items-stretch gap-2">
           <div className="flex-1 relative">

@@ -30,6 +30,7 @@ import { hasStyling, parseAnsiText } from './core/ansi';
 import { RxFrameAssembler, RxUnit } from './core/framer';
 import { getSerialApi, sameUsbDevice, SerialPortLike, usbInfoOf } from './core/webSerial';
 import { DEFAULT_PLUGINS, runRxPlugin, runTxPlugin } from './core/pluginEngine';
+import { appendExtendedCommand, removeCommandGroup } from './core/commands';
 import {
   buildSimulatedEchoReply,
   createNextSimulatedPacket,
@@ -1310,6 +1311,18 @@ export default function App() {
     [appendSystemLog, settings.maxLogLines]
   );
 
+  const handleAddExtendedCommand = useCallback((cmd: Omit<ExtendedCommand, 'id'>) => {
+    setExtendedCommands((prev) => appendExtendedCommand(prev, cmd));
+  }, []);
+
+  const handleDeleteExtendedCommand = useCallback((id: string) => {
+    setExtendedCommands((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
+  const handleDeleteExtendedCommandGroup = useCallback((group: string) => {
+    setExtendedCommands((prev) => removeCommandGroup(prev, group));
+  }, []);
+
   const handleStartBatch = useCallback(async () => {
     if (extendedCommands.length === 0) return;
     batchStopRef.current = false;
@@ -1470,6 +1483,10 @@ export default function App() {
               onClearLogs={handleClearData}
               onSaveLogs={handleSaveData}
               extendedCommands={extendedCommands}
+              onAddExtendedCommand={handleAddExtendedCommand}
+              onDeleteExtendedCommand={handleDeleteExtendedCommand}
+              onDeleteExtendedCommandGroup={handleDeleteExtendedCommandGroup}
+              onManageExtendedCommands={() => setActiveView('commands')}
             />
           </>
         )}
@@ -1579,15 +1596,8 @@ export default function App() {
         {activeView === 'commands' && (
           <CommandsView
             commands={extendedCommands}
-            onAddCommand={(cmd) =>
-              setExtendedCommands((prev) => [
-                ...prev.slice(0, 599),
-                { ...cmd, id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` },
-              ])
-            }
-            onDeleteCommand={(id) =>
-              setExtendedCommands((prev) => prev.filter((c) => c.id !== id))
-            }
+            onAddCommand={handleAddExtendedCommand}
+            onDeleteCommand={handleDeleteExtendedCommand}
             onSendCommand={(cmd) => {
               sendPayload(cmd.payload, cmd.isHex);
             }}

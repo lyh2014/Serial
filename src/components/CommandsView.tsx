@@ -162,7 +162,7 @@ export const CommandsView: React.FC<CommandsViewProps> = ({
           <input
             type="number"
             min={50}
-            step={50}
+            step={1}
             value={delayMs}
             onChange={(e) => setDelayMs(Number(e.target.value) || 200)}
             aria-label="步进延时毫秒"
